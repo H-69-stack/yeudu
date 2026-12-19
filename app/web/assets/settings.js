@@ -123,14 +123,20 @@ function buildLibRow(lib) {
     ]),
     el('td', {}, [
       el('div', { class: 'mono', text: lib.csvRel || lib.csvPath || '（未登记 CSV）', title: lib.csvPath || lib.csvRel || '' }),
-      el('div', { style: 'margin-top:2px' }, [
+      el('div', { style: 'margin-top:2px;display:flex;gap:6px;flex-wrap:wrap;align-items:center' }, [
         lib.csvExists
-          ? el('span', { class: 'badge badge-ok', text: '文件存在' })
+          ? el('span', { class: 'badge badge-ok', text: `文件存在${lib.csvRows != null ? `（${lib.csvRows} 行）` : ''}` })
           : el('span', { class: 'badge badge-err', text: '文件缺失' }),
+        lib.needsSync
+          ? el('span', {
+              class: 'badge badge-warn',
+              text: `需同步 ${lib.csvDiff > 0 ? `+${lib.csvDiff}` : lib.csvDiff}`,
+              title: `CSV ${lib.csvRows} 行，库内 ${lib.works} 条`,
+            })
+          : null,
         !lib.csvExists
           ? el('span', {
               class: 'hint',
-              style: 'margin-left:6px',
               text: '检查 D:\\A-knowledge 下该路径是否改名',
             })
           : null,

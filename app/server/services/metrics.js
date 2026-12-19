@@ -115,14 +115,22 @@ export function recomputeScores(opts = {}) {
   return { library: scope, updated: n };
 }
 
-/* ── Crossref 被引抓取 ─────────────────────────────────────────────── */
+/* ── Crossref + OpenAlex 双源被引抓取 ──────────────────────────────── */
 
 function timeoutSignal(ms) {
   return AbortSignal.timeout(ms);
 }
 
+/** 去掉 arXiv 版本号后缀（如 2401.12345v2 → 2401.12345） */
+export function cleanArxivId(arxivId) {
+  return String(arxivId || '')
+    .trim()
+    .replace(/^arxiv:\s*/i, '')
+    .replace(/v\d+$/i, '');
+}
+
 /**
- * 抓一个 DOI 的被引次数。
+ * 抓一个 DOI 的被引次数（Crossref，保留原导出签名）。
  * @returns {Promise<{ok:boolean, citations:number|null, status:number, error?:string}>}
  */
 export async function fetchCitationCount(doi, { fetchImpl = fetch, mailto = '' } = {}) {
@@ -144,7 +152,34 @@ export async function fetchCitationCount(doi, { fetchImpl = fetch, mailto = '' }
   }
 }
 
-/** 待抓的 DOI（按小写去重；force 时包括已抓过的） */
+/**
+ * 通过 OpenAlex 抓被引次数（免费、无需 key，原生覆盖 arXiv 论文）。
+ * 优先按 DOI 查，无 DOI 时按 10.48550/arXiv.<id> 查。
+ * @returns {Promise<{ok:boolean, citations:number|null, status:number, source:'openalex', error?:string}>}
+ */
+export async function fetchOpenAlexCitation({ doi = '', arxivId = '', fetchImpl = fetch, mailto = '' } = {}) {
+  const cleanDoi = String(doi || '').trim();
+  const cleanAx = cleanArxivId(arxivId);
+  const lookup = cleanDoi ? cleanDoi : cleanAx ? `10.48550/arXiv.${cleanAx}` : '';
+  if (!lookup) return { ok: false, citations: null, status: 0, source: 'openalex', error: 'missing-id' };
+  const qs = `select=cited_by_count,doi${mailto ? `&mailto=${encodeURIComponent(mailto)}` : ''}`;
+  const url = `https://api.openalex.org/works/https://doi.org/${encodeURIComponent(lookup)}?${qs}`;
+  try {
+    const res = await fetchImpl(url, {
+      headers: { 'User-Agent': `AgentLit/1.0 (${mailto || 'local'})`, Accept: 'application/json' },
+      signal: timeoutSignal(config.metrics.timeoutMs),
+    });
+    if (res.status === 404) return { ok: true, citations: 0, status: 404, source: 'openalex' };
+    if (!res.ok) return { ok: false, citations: null, status: res.status, source: 'openalex', error: `HTTP ${res.status}` };
+    const body = await res.json();
+    const n = body?.cited_by_count;
+    return { ok: true, citations: Number.isFinite(Number(n)) ? Number(n) : 0, status: res.status, source: 'openalex' };
+  } catch (e) {
+    return { ok: false, citations: null, status: 0, source: 'openalex', error: e?.message || String(e) };
+  }
+}
+
+/** 待抓的 DOI（保留原导出签名） */
 export function pendingDois({ library = 'all', force = false } = {}) {
   const params = [];
   let where = "retired = 0 AND doi IS NOT NULL AND trim(doi) <> ''";
@@ -160,10 +195,30 @@ export function pendingDois({ library = 'all', force = false } = {}) {
   );
 }
 
+/** 待抓的 arXiv 条目（仅针对 DOI 为空但有 arXiv 的行，按去版本化 arXiv ID 去重） */
+export function pendingArxiv({ library = 'all', force = false } = {}) {
+  const params = [];
+  let where = "retired = 0 AND (doi IS NULL OR trim(doi) = '') AND arxiv_id IS NOT NULL AND trim(arxiv_id) <> ''";
+  if (library !== 'all') {
+    where += ' AND library_key = ?';
+    params.push(library);
+  }
+  if (!force) where += ' AND citations_at IS NULL';
+  const rows = all(`SELECT id, arxiv_id FROM works WHERE ${where}`, params);
+  const byAx = new Map();
+  for (const r of rows) {
+    const k = cleanArxivId(r.arxiv_id).toLowerCase();
+    if (!k) continue;
+    if (!byAx.has(k)) byAx.set(k, { arxivId: cleanArxivId(r.arxiv_id), workIds: [] });
+    byAx.get(k).workIds.push(r.id);
+  }
+  return [...byAx.values()].sort((a, b) => b.workIds.length - a.workIds.length || a.arxivId.localeCompare(b.arxivId));
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * 批量抓被引并回写（同一 DOI 的所有行一起更新）。
+ * 批量双源抓被引并回写（Crossref + OpenAlex 回退，覆盖 DOI 与纯 arXiv 论文）。
  * @param {{library?:string, limit?:number, force?:boolean, concurrency?:number, fetchImpl?:Function, onProgress?:Function}} opts
  */
 export async function refreshCitations(opts = {}) {
@@ -173,8 +228,11 @@ export async function refreshCitations(opts = {}) {
   const force = Boolean(opts.force);
   const fetchImpl = opts.fetchImpl || fetch;
   const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
+  const mailto = config.metrics.mailto || config.enrich.mailto;
 
-  const allPending = pendingDois({ library, force });
+  const doiTargets = pendingDois({ library, force }).map((d) => ({ kind: 'doi', doi: d.doi, key: d.doi }));
+  const axTargets = pendingArxiv({ library, force }).map((a) => ({ kind: 'arxiv', arxivId: a.arxivId, workIds: a.workIds, key: `arxiv:${a.arxivId}` }));
+  const allPending = [...doiTargets, ...axTargets];
   const targets = limit ? allPending.slice(0, limit) : allPending;
   const started = Date.now();
   let done = 0;
@@ -184,26 +242,60 @@ export async function refreshCitations(opts = {}) {
   const now = Date.now();
   const items = [];
 
-  log.info('metrics.refresh.start', { library, targets: targets.length, force, concurrency });
+  log.info('metrics.refresh.start', {
+    library,
+    targets: targets.length,
+    doiTargets: doiTargets.length,
+    arxivTargets: axTargets.length,
+    force,
+    concurrency,
+  });
 
   let cursor = 0;
   async function worker() {
     while (cursor < targets.length) {
       const t = targets[cursor++];
-      const out = await fetchCitationCount(t.doi, { fetchImpl, mailto: config.metrics.mailto || config.enrich.mailto });
+      let out;
+      let source = 'crossref';
+      if (t.kind === 'doi') {
+        const cr = await fetchCitationCount(t.doi, { fetchImpl, mailto });
+        if (cr.ok && cr.citations > 0) {
+          out = cr;
+        } else {
+          // Crossref 失败 / 0 / 404 → 用 OpenAlex 回退取较大有效值
+          const oa = await fetchOpenAlexCitation({ doi: t.doi, fetchImpl, mailto });
+          if (oa.ok && (!cr.ok || oa.citations >= cr.citations)) {
+            out = oa;
+            source = 'openalex';
+          } else {
+            out = cr;
+          }
+        }
+      } else {
+        out = await fetchOpenAlexCitation({ arxivId: t.arxivId, fetchImpl, mailto });
+        source = 'openalex';
+      }
       done += 1;
       if (!out.ok) {
         failed += 1;
         // 网络/5xx 不写 citations_at：下一轮还会重试
-        items.push({ doi: t.doi, status: 'error', error: out.error, http: out.status });
+        items.push({ doi: t.key, source, status: 'error', error: out.error, http: out.status });
       } else {
         if (out.citations > 0) filled += 1;
         else noMatch += 1;
-        run(
-          'UPDATE works SET citations = ?, citations_at = ? WHERE lower(doi) = ? AND retired = 0',
-          [out.citations, now, t.doi],
-        );
-        items.push({ doi: t.doi, status: out.citations > 0 ? 'ok' : 'zero', citations: out.citations });
+        if (t.kind === 'doi') {
+          run(
+            'UPDATE works SET citations = ?, citations_at = ? WHERE lower(doi) = ? AND retired = 0',
+            [out.citations, now, t.doi],
+          );
+        } else {
+          const ph = t.workIds.map(() => '?').join(',');
+          run(
+            `UPDATE works SET citations = ?, citations_at = ? WHERE id IN (${ph}) AND retired = 0`,
+            [out.citations, now, ...t.workIds],
+          );
+        }
+        items.push({ doi: t.key, source, status: out.citations > 0 ? 'ok' : 'zero', citations: out.citations });
       }
       onProgress({ done, total: targets.length, ok: filled, failed });
       if (config.metrics.delayMs) await sleep(config.metrics.delayMs);
@@ -245,6 +337,8 @@ export function metricsStatus(library = 'all') {
   const row = get(
     `SELECT count(*) AS total,
             sum(CASE WHEN doi IS NOT NULL AND trim(doi) <> '' THEN 1 ELSE 0 END) AS withDoi,
+            sum(CASE WHEN arxiv_id IS NOT NULL AND trim(arxiv_id) <> '' THEN 1 ELSE 0 END) AS withArxiv,
+            sum(CASE WHEN (doi IS NOT NULL AND trim(doi) <> '') OR (arxiv_id IS NOT NULL AND trim(arxiv_id) <> '') THEN 1 ELSE 0 END) AS eligible,
             sum(CASE WHEN citations_at IS NOT NULL THEN 1 ELSE 0 END) AS attempted,
             sum(CASE WHEN citations IS NOT NULL THEN 1 ELSE 0 END) AS withCitations,
             max(citations_at) AS lastAt,
@@ -256,6 +350,8 @@ export function metricsStatus(library = 'all') {
     library,
     total: row.total || 0,
     withDoi: row.withDoi || 0,
+    withArxiv: row.withArxiv || 0,
+    eligible: row.eligible || 0,
     attempted: row.attempted || 0,
     withCitations: row.withCitations || 0,
     scored: row.scored || 0,

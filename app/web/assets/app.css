@@ -983,3 +983,36 @@ td.no .rank {
 }
 td.no .rank + a { margin-left: 0; }
 .pick-evidence { color: var(--ink3); }
+
+/* ── 侧栏 12 库分组与 CSV 同步提示 ──────────────────────────────── */
+.lib-group-label {
+  margin: 10px 4px 3px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink3);
+  letter-spacing: 0.02em;
+}
+.lib-sync-dot {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #f59e0b66;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+#syncNote {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #fffbeb;
+  border-color: #fcd34d;
+  color: #78350f;
+}
+.badge-warn { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b66; }

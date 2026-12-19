@@ -25,6 +25,8 @@ const LIST_QUERY = {
   yearTo: { type: 'int', min: 1000, max: 2999 },
   hasPdf: { type: 'bool' },
   hasArxiv: { type: 'bool' },
+  missingIntro: { type: 'bool' },
+  missingId: { type: 'bool' },
   translateState: { type: 'enum', enum: ['none', 'partial', 'full'] },
   sort: { type: 'enum', enum: ['no', 'year', 'title', 'updated'] },
   // v10：专题下的「精选 10 篇 / 最新 10 篇」；设置后忽略 sort/order/page，取前 pageSize 条

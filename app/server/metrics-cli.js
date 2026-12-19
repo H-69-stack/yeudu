@@ -67,11 +67,11 @@ let report = null;
 try {
   const before = metricsStatus(args.library);
   console.log(
-    `范围 ${args.library}：${before.total} 条，有 DOI ${before.withDoi}，已抓 ${before.withCitations}，已评分 ${before.scored}`,
+    `范围 ${args.library}：${before.total} 条，有 DOI ${before.withDoi}，有 arXiv ${before.withArxiv ?? 0}，已抓 ${before.withCitations}，已评分 ${before.scored}`,
   );
 
   if (!args.skipFetch) {
-    console.log(`开始抓 Crossref 被引（并发 ${args.concurrency}${args.force ? '，强制重抓' : ''}）…`);
+    console.log(`开始抓 Crossref + OpenAlex 被引（并发 ${args.concurrency}${args.force ? '，强制重抓' : ''}）…`);
     let lastLog = 0;
     const out = await refreshCitations({
       library: args.library,

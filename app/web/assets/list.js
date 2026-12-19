@@ -38,6 +38,8 @@ const state = {
   pick: '', // '' | 'top'（精选 10 篇）| 'latest'（最新 10 篇）
   type: '',
   hasPdf: '',
+  yearFrom: '',
+  meta: '', // '' | 'missingIntro' | 'missingId'
   sort: 'no',
   order: 'asc',
   page: 1,
@@ -68,6 +70,10 @@ function readUrl() {
   state.type = type;
   const hasPdf = u.searchParams.get('hasPdf');
   state.hasPdf = hasPdf === '1' || hasPdf === '0' ? hasPdf : '';
+  const yf = u.searchParams.get('yearFrom');
+  state.yearFrom = yf && /^\d{4}$/.test(yf) ? yf : '';
+  const meta = u.searchParams.get('meta');
+  state.meta = meta === 'missingIntro' || meta === 'missingId' ? meta : '';
   const sort = u.searchParams.get('sort');
   state.sort = SORTS.includes(sort) ? sort : 'no';
   state.order = u.searchParams.get('order') === 'desc' ? 'desc' : 'asc';
@@ -87,6 +93,8 @@ function writeUrl({ push = false } = {}) {
     pick: state.pick,
     type: state.type,
     hasPdf: state.hasPdf,
+    yearFrom: state.yearFrom,
+    meta: state.meta,
     sort: state.sort,
     order: state.order,
     page: state.page,
@@ -167,14 +175,15 @@ function renderLibSwitch() {
   box.textContent = '';
   const libs = state.libs;
   $('libTotal').textContent = String(libs.total.works);
-  const mk = (key, label, works) =>
-    el(
+  const mk = (key, label, works, info = null) => {
+    const syncTip = info && info.needsSync ? `（CSV 有变更：${info.csvDiff > 0 ? `+${info.csvDiff}` : info.csvDiff}）` : '';
+    return el(
       'button',
       {
         class: `lib-item${state.lib === key ? ' active' : ''}`,
         type: 'button',
         'aria-pressed': state.lib === key ? 'true' : 'false',
-        title: `${label} · ${works} 条${key === ALL_KEY ? '（跨库）' : ''}`,
+        title: `${label} · ${works} 条${key === ALL_KEY ? '（跨库）' : ''}${syncTip}`,
         onclick: () => switchLibrary(key),
       },
       [
@@ -182,11 +191,56 @@ function renderLibSwitch() {
           ? el('span', { class: 'lib-badge lib-badge-all', text: 'ALL' })
           : libBadge(key, libs),
         el('span', { class: 'lib-item-name', text: label }),
+        info && info.needsSync
+          ? el('span', {
+              class: 'lib-sync-dot',
+              text: info.csvDiff > 0 ? `+${info.csvDiff}` : 'Δ',
+              title: `CSV ${info.csvRows} 行 / 库内 ${works} 条，建议到设置页同步`,
+            })
+          : null,
         el('span', { class: 'lib-count', text: String(works) }),
       ],
     );
+  };
   box.append(mk(ALL_KEY, '全部文献', libs.total.works));
-  for (const it of libs.items) box.append(mk(it.key, it.label, it.works));
+
+  const groups = Array.isArray(libs.groups) && libs.groups.length ? libs.groups : [];
+  if (groups.length) {
+    for (const g of groups) {
+      const members = libs.items.filter((it) => it.group === g.key);
+      if (!members.length) continue;
+      box.append(el('div', { class: 'lib-group-label', text: g.label }));
+      for (const it of members) box.append(mk(it.key, it.label, it.works, it));
+    }
+    const grouped = new Set(groups.map((g) => g.key));
+    const rest = libs.items.filter((it) => !grouped.has(it.group));
+    if (rest.length) {
+      box.append(el('div', { class: 'lib-group-label', text: '其他' }));
+      for (const it of rest) box.append(mk(it.key, it.label, it.works, it));
+    }
+  } else {
+    for (const it of libs.items) box.append(mk(it.key, it.label, it.works, it));
+  }
+
+  // CSV 未同步提示条
+  const syncNote = $('syncNote');
+  if (syncNote) {
+    const unsynced = libs.items.filter((it) => it.needsSync);
+    if (unsynced.length) {
+      syncNote.textContent = '';
+      syncNote.append(
+        el('span', {
+          text: `检测到 ${unsynced.length} 个库的 CSV 与数据库行数不一致：${unsynced
+            .map((it) => `${it.short}（CSV ${it.csvRows} / 库 ${it.works}）`)
+            .join('、')}`,
+        }),
+        el('a', { class: 'small btn', href: 'settings.html#libraries', text: '去设置页同步' }),
+      );
+      syncNote.hidden = false;
+    } else {
+      syncNote.hidden = true;
+    }
+  }
 
   syncLibLinks(state.lib, libs);
   const chip = $('chipHasPdf');
@@ -379,6 +433,9 @@ async function loadWorks() {
     pick: state.pick,
     type: state.pick ? '' : state.type,
     hasPdf: state.pick ? '' : state.hasPdf,
+    yearFrom: state.pick ? '' : state.yearFrom,
+    missingIntro: !state.pick && state.meta === 'missingIntro' ? '1' : '',
+    missingId: !state.pick && state.meta === 'missingId' ? '1' : '',
     sort: state.sort,
     order: state.order,
     page: state.page,
@@ -427,10 +484,14 @@ function clearFilters() {
   state.sectionNo = '';
   state.pick = '';
   state.hasPdf = '';
+  state.yearFrom = '';
+  state.meta = '';
   state.page = 1;
   $('q').value = '';
   $('type').value = '';
   $('pdfFilter').value = '';
+  $('yearFilter').value = '';
+  $('metaFilter').value = '';
   $('chipHasPdf').classList.remove('active');
   writeUrl({ push: true });
   renderLibSwitch();
@@ -455,7 +516,7 @@ function renderEmpty() {
     );
     return;
   }
-  const filtered = !!(state.q || state.sectionNo || state.type || state.hasPdf);
+  const filtered = !!(state.q || state.sectionNo || state.type || state.hasPdf || state.yearFrom || state.meta);
   const imported = state.stats ? num(state.stats.works, 0) : -1;
   if (!filtered && imported === 0) {
     box.append(
@@ -913,6 +974,18 @@ function bindToolbar() {
     state.page = 1;
     $('chipHasPdf').classList.toggle('active', state.hasPdf === '1');
     $('chipHasPdf').setAttribute('aria-pressed', state.hasPdf === '1' ? 'true' : 'false');
+    writeUrl({ push: true });
+    loadWorks();
+  });
+  $('yearFilter').addEventListener('change', (e) => {
+    state.yearFrom = e.target.value;
+    state.page = 1;
+    writeUrl({ push: true });
+    loadWorks();
+  });
+  $('metaFilter').addEventListener('change', (e) => {
+    state.meta = e.target.value;
+    state.page = 1;
     writeUrl({ push: true });
     loadWorks();
   });
@@ -1420,6 +1493,8 @@ function renderEnrichResult(out) {
 function syncControls() {
   $('q').value = state.q;
   $('pdfFilter').value = state.hasPdf;
+  $('yearFilter').value = state.yearFrom;
+  $('metaFilter').value = state.meta;
   $('sort').value = state.sort;
   $('pageSize').value = String(state.pageSize);
   $('btnOrder').textContent = state.order === 'desc' ? '降序 ↓' : '升序 ↑';

@@ -90,8 +90,8 @@ function range(n) {
 // ─────────────────────────────────────────────────────────────
 // 1. 读取：计数 + 编号唯一性
 // ─────────────────────────────────────────────────────────────
-test('9 个库的 readLibraryRecords 计数与编号口径', () => {
-  assert.equal(DEFS.length, 9);
+test('12 个库的 readLibraryRecords 计数与编号口径（兼容待扩充空库）', () => {
+  assert.equal(DEFS.length, 12);
 
   const seenNo = new Set();
   const allRecords = [];
@@ -267,7 +267,7 @@ test('merge 全库：分库计数、sort_no、库归属、retired=0', () => {
     const report = importWorks({ mode: 'merge', library: 'all' });
     assert.equal(report.ok, true);
     assert.equal(report.mode, 'merge');
-    assert.equal(report.libraries.length, 9);
+    assert.equal(report.libraries.length, 12);
     assert.equal(report.totals.failed, 0);
     assert.equal(report.totals.inserted, TOTAL);
     assert.equal(report.totals.read, TOTAL);
@@ -280,8 +280,8 @@ test('merge 全库：分库计数、sort_no、库归属、retired=0', () => {
     for (const def of DEFS) {
       const row = get(
         `SELECT count(*) AS n,
-                sum(CASE WHEN sort_no > 0 THEN 1 ELSE 0 END) AS sorted,
-                sum(CASE WHEN origin = 'import' THEN 1 ELSE 0 END) AS imported
+                COALESCE(sum(CASE WHEN sort_no > 0 THEN 1 ELSE 0 END), 0) AS sorted,
+                COALESCE(sum(CASE WHEN origin = 'import' THEN 1 ELSE 0 END), 0) AS imported
            FROM works WHERE library_key = ?`,
         [def.key],
       );

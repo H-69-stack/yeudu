@@ -22,6 +22,16 @@ import { config, paths } from './config.js';
 
 export const DEFAULT_LIBRARY = 'agentwf';
 
+/** 侧栏研究板块分组（按用户 8 大核心板块 + 应用领域组织 12 库） */
+export const LIBRARY_GROUPS = [
+  { key: 'core', label: '核心方法与理论' },
+  { key: 'compress', label: '压缩、量化与边缘' },
+  { key: 'llm_agent', label: '大模型与智能体' },
+  { key: 'domain', label: '应用领域 · PHM 与带电摩擦副' },
+];
+
+const GROUP_LABEL_MAP = new Map(LIBRARY_GROUPS.map((g) => [g.key, g.label]));
+
 /**
  * 库定义。`csvRel` 相对「库根目录」（默认 = 03-code 的上两级，即 D:\A-knowledge）。
  * profile 决定用哪套列适配器解析 CSV（见 services/importer.js）：
@@ -31,23 +41,16 @@ export const DEFAULT_LIBRARY = 'agentwf';
  *   light  = 编号,子领域,年份,标题,中文译名/术语,作者,出处,类型,层级,DOI,下载链接,贡献定位,核验状态
  */
 const DEFS = [
+  // —— 核心方法与理论 ——
   {
-    key: 'agentwf',
-    label: 'Agent 工作流',
-    short: 'AGT',
-    prefix: '',
-    profile: 'agent',
-    csvRel: 'agent工作流优化/Agent工作流文献清单.csv',
-    description: '默认库：本仓库 477 条清单（23 专题），含 arXiv/DOI/ISBN 与已下载 PDF',
-  },
-  {
-    key: 'aiagent',
-    label: 'AI Agent',
-    short: 'AIA',
-    prefix: 'AIA-',
-    profile: 'agent',
-    csvRel: 'agent/AI_Agent文献清单.csv',
-    description: 'AI Agent 专题清单（按专题分节，与默认库同构）',
+    key: 'sp',
+    label: '信号处理',
+    short: 'SP',
+    prefix: 'SP-',
+    profile: 'signal',
+    group: 'core',
+    csvRel: 'Signal processing/signal_processing_bibliography.csv',
+    description: '信号处理参考文献（含中文标题、DOI、核验状态）',
   },
   {
     key: 'ml',
@@ -55,6 +58,7 @@ const DEFS = [
     short: 'ML',
     prefix: 'ML-',
     profile: 'agent',
+    group: 'core',
     csvRel: '机器学习/机器学习文献清单.csv',
     description: '机器学习文献清单（按专题分节）',
   },
@@ -64,24 +68,80 @@ const DEFS = [
     short: 'DL',
     prefix: 'DL-',
     profile: 'dl',
+    group: 'core',
     csvRel: '深度学习与神经网络/深度学习与神经网络_文献清单.csv',
     description: '深度学习与神经网络清单（含中文标题与备注）',
   },
   {
-    key: 'sp',
-    label: '信号处理',
-    short: 'SP',
-    prefix: 'SP-',
-    profile: 'signal',
-    csvRel: 'Signal processing/signal_processing_bibliography.csv',
-    description: '信号处理参考文献（含中文标题、DOI、核验状态）',
+    key: 'algo',
+    label: '人工智能算法',
+    short: 'ALGO',
+    prefix: 'ALGO-',
+    profile: 'agent',
+    group: 'core',
+    csvRel: '人工智能算法/人工智能算法文献清单.csv',
+    description: '启发式搜索、规划、组合优化、演化/群智能、博弈与决策算法清单（待扩充）',
   },
+  // —— 压缩、量化与边缘 ——
+  {
+    key: 'quant',
+    label: '量化与量化推理',
+    short: 'QNT',
+    prefix: 'QNT-',
+    profile: 'agent',
+    group: 'compress',
+    csvRel: '量化与量化推理/量化与量化推理文献清单.csv',
+    description: 'PTQ/QAT、低比特、FP8/FP4、KV-Cache 量化与量化推理内核/引擎清单（待扩充）',
+  },
+  {
+    key: 'light',
+    label: '轻量化与边缘部署',
+    short: 'LW',
+    prefix: 'LW-',
+    profile: 'light',
+    group: 'compress',
+    csvRel: '量化与边缘部署/轻量化与边缘部署_文献清单.csv',
+    description: '轻量化与边缘部署清单（中文术语串、DOI、下载链接、核验状态）',
+  },
+  // —— 大模型与智能体 ——
+  {
+    key: 'llm',
+    label: '大模型基础与推理',
+    short: 'LLM',
+    prefix: 'LLM-',
+    profile: 'agent',
+    group: 'llm_agent',
+    csvRel: '大模型基础与推理/大模型基础与推理文献清单.csv',
+    description: 'LLM 架构、预训练/缩放、后训练对齐、长上下文与推理服务系统清单（待扩充）',
+  },
+  {
+    key: 'aiagent',
+    label: 'AI Agent',
+    short: 'AIA',
+    prefix: 'AIA-',
+    profile: 'agent',
+    group: 'llm_agent',
+    csvRel: 'agent/AI_Agent文献清单.csv',
+    description: 'AI Agent 专题清单（按专题分节，与默认库同构）',
+  },
+  {
+    key: 'agentwf',
+    label: 'Agent 工作流',
+    short: 'AGT',
+    prefix: '',
+    profile: 'agent',
+    group: 'llm_agent',
+    csvRel: 'agent工作流优化/Agent工作流文献清单.csv',
+    description: '默认库：本仓库 477 条清单（23 专题），含 arXiv/DOI/ISBN 与已下载 PDF',
+  },
+  // —— 应用领域 · PHM 与带电摩擦副 ——
   {
     key: 'fd',
     label: '故障诊断',
     short: 'FD',
     prefix: 'FD-',
     profile: 'signal',
+    group: 'domain',
     csvRel: '故障诊断/fault_diagnosis_bibliography.csv',
     description: '故障诊断参考文献（含中文标题、DOI、核验状态）',
   },
@@ -91,6 +151,7 @@ const DEFS = [
     short: 'RING',
     prefix: 'RING-',
     profile: 'agent',
+    group: 'domain',
     csvRel: '带电摩擦副/导电滚环/导电滚环故障诊断文献清单.csv',
     description: '带电摩擦副 · 导电滚环故障诊断清单',
   },
@@ -100,17 +161,9 @@ const DEFS = [
     short: 'ROLL',
     prefix: 'ROLL-',
     profile: 'agent',
+    group: 'domain',
     csvRel: '带电摩擦副/导电滚环/滚环故障诊断文献清单.csv',
     description: '带电摩擦副 · 滚环故障诊断清单（含长专题名）',
-  },
-  {
-    key: 'light',
-    label: '轻量化与边缘部署',
-    short: 'LW',
-    prefix: 'LW-',
-    profile: 'light',
-    csvRel: '量化与边缘部署/轻量化与边缘部署_文献清单.csv',
-    description: '轻量化与边缘部署清单（中文术语串、DOI、下载链接、核验状态）',
   },
 ];
 
@@ -141,7 +194,7 @@ export function libraryDefs() {
     } catch {
       csvExists = false;
     }
-    return { ...d, csvPath, csvExists, default: d.key === DEFAULT_LIBRARY };
+    return { ...d, groupLabel: GROUP_LABEL_MAP.get(d.group) || '', csvPath, csvExists, default: d.key === DEFAULT_LIBRARY };
   });
 }
 
@@ -232,7 +285,7 @@ export function libraryShort(key) {
   return def ? def.short : String(key || '').toUpperCase();
 }
 
-/** 全库清单（含缺失 CSV 的告警，供 /api/libraries 用） */
+/** 全库清单（含缺失 CSV 的告警与研究分组，供 /api/libraries 用） */
 export function libraryCatalog() {
   return libraryDefs().map((d) => ({
     key: d.key,
@@ -240,6 +293,8 @@ export function libraryCatalog() {
     short: d.short,
     prefix: d.prefix,
     profile: d.profile,
+    group: d.group || 'other',
+    groupLabel: d.groupLabel || '',
     description: d.description,
     csvPath: d.csvPath,
     csvRel: d.csvRel,

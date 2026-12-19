@@ -53,13 +53,15 @@ export async function loadLibraries({ reload = false } = {}) {
       const list = items.length ? items : [{ ...FALLBACK_LIB }];
       const def = pickDefault(list, out && out.default);
       const total = sumTotal(list, out && out.total);
-      cache = { ok: true, default: def, items: list, byKey: new Map(list.map((x) => [x.key, x])), total };
+      const groups = Array.isArray(out && out.groups) ? out.groups : [];
+      cache = { ok: true, default: def, groups, items: list, byKey: new Map(list.map((x) => [x.key, x])), total };
     } catch (error) {
       const list = [{ ...FALLBACK_LIB }];
       cache = {
         ok: false,
         error,
         default: FALLBACK_LIB.key,
+        groups: [],
         items: list,
         byKey: new Map(list.map((x) => [x.key, x])),
         total: { works: 0, withPdf: 0, sections: 0 },
@@ -79,11 +81,16 @@ function normalizeLib(it, i) {
     short: String((it && it.short) || key.toUpperCase()),
     prefix: String((it && it.prefix) || ''),
     profile: (it && it.profile) || '',
+    group: (it && it.group) || 'other',
+    groupLabel: (it && it.groupLabel) || '',
     description: (it && it.description) || '',
     csvPath: (it && it.csvPath) || '',
     csvRel: (it && it.csvRel) || '',
     // csvExists 缺省按「存在」处理：老后端不返回该字段，别误报文件缺失
     csvExists: !it || it.csvExists !== false,
+    csvRows: it && Number.isFinite(Number(it.csvRows)) ? Number(it.csvRows) : null,
+    csvDiff: it && Number.isFinite(Number(it.csvDiff)) ? Number(it.csvDiff) : 0,
+    needsSync: Boolean(it && it.needsSync),
     isDefault: !!(it && (it.isDefault || it.default)),
     works: Number((it && it.works) || 0),
     withPdf: Number((it && it.withPdf) || 0),

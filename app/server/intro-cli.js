@@ -30,8 +30,9 @@ import { scanBatch, countPendingIntro, introStats } from './services/intro.js';
 import { libraryKeys, parseLibraryScope } from './libraries.js';
 
 const USAGE = [
-  '用法：node server/intro-cli.js [--library=all|<key>] [--mode=dry-run|merge] [--limit=N] [--batch=N] [--concurrency=N] [--force] [--report=prefix] [--json]',
+  '用法：node server/intro-cli.js [--library=all|<key>] [--mode=dry-run|merge] [--limit=N] [--batch=N] [--concurrency=N] [--provider=id] [--model=name] [--force] [--report=prefix] [--json]',
   '  默认：--library=all --mode=dry-run --batch=20 --concurrency=4 --limit=0（不限）',
+  '  --provider / --model：临时覆盖本次生成的 provider 与模型（不改配置）',
   '  --force：连已有简介一起重写（默认只补空缺）',
   `  可用库：all, ${libraryKeys().join(', ')}`,
 ].join('\n');
@@ -46,7 +47,7 @@ function takeValue(argv, i, name) {
 }
 
 function parseArgs(argv) {
-  const out = { library: 'all', mode: 'dry-run', limit: 0, batch: 20, concurrency: 0, report: null, json: false, force: false };
+  const out = { library: 'all', mode: 'dry-run', limit: 0, batch: 20, concurrency: 0, provider: null, model: null, report: null, json: false, force: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--json') out.json = true;
@@ -72,6 +73,14 @@ function parseArgs(argv) {
     } else if (a === '--concurrency' || a.startsWith('--concurrency=')) {
       const r = takeValue(argv, i, '--concurrency');
       out.concurrency = Math.max(0, Math.min(Number(r.value) || 0, 12));
+      i = r.next;
+    } else if (a === '--provider' || a.startsWith('--provider=')) {
+      const r = takeValue(argv, i, '--provider');
+      out.provider = r.value;
+      i = r.next;
+    } else if (a === '--model' || a.startsWith('--model=')) {
+      const r = takeValue(argv, i, '--model');
+      out.model = r.value;
       i = r.next;
     } else if (a === '--report' || a.startsWith('--report=')) {
       const r = takeValue(argv, i, '--report');
@@ -116,6 +125,8 @@ openDb(cfg.server.dbPath);
 migrate();
 
 if (args.concurrency > 0) cfg.intro.concurrency = args.concurrency;
+if (args.provider) cfg.intro.provider = args.provider;
+if (args.model) cfg.intro.model = args.model;
 const dryRun = args.mode === 'dry-run';
 
 const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '').replace('T', '-');

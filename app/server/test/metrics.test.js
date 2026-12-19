@@ -174,7 +174,14 @@ test('refreshCitations：只抓没有 citations_at 的 DOI、写入被引数、�
     '10.1000/c': null, // 模拟网络失败
   };
   const stubFetch = async (url) => {
-    const doi = decodeURIComponent(String(url).split('/works/')[1].split('?')[0]);
+    const s = String(url);
+    if (s.includes('api.openalex.org')) {
+      const doi = decodeURIComponent(s.split('/works/https://doi.org/')[1].split('?')[0]);
+      const val = results[doi];
+      if (val === null) throw new Error('network down');
+      return { ok: true, status: 200, async json() { return { cited_by_count: val }; } };
+    }
+    const doi = decodeURIComponent(s.split('/works/')[1].split('?')[0]);
     calls.push(doi);
     const val = results[doi];
     if (val === null) throw new Error('network down');
@@ -201,11 +208,13 @@ test('refreshCitations：只抓没有 citations_at 的 DOI、写入被引数、�
 });
 
 test('refreshCitations(force)：已有引用数也会重抓', async () => {
-  const stubFetch = async () => ({
+  const stubFetch = async (url) => ({
     ok: true,
     status: 200,
     async json() {
-      return { message: { 'is-referenced-by-count': 7 } };
+      return String(url).includes('api.openalex.org')
+        ? { cited_by_count: 7 }
+        : { message: { 'is-referenced-by-count': 7 } };
     },
   });
   const out = await refreshCitations({ library: 'agentwf', force: true, fetchImpl: stubFetch });

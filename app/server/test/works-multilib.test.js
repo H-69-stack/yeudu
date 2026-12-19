@@ -111,14 +111,14 @@ test("listWorks：library='all' 返回全部，并按库注册顺序 + sort_no �
   const r = listWorks({ library: 'all', pageSize: 200 });
   assert.equal(r.total, 5);
   assert.equal(r.library, 'all');
-  // 库注册顺序 agentwf → ml → sp；库内按 sort_no（section_no + seq/100000）
-  assert.deepEqual(nos(r), ['4.1', '4.2', 'ML-1.1', 'ML-2.1', 'SP-3']);
+  // 新板块分组顺序 sp → ml → agentwf；库内按 sort_no（section_no + seq/100000）
+  assert.deepEqual(nos(r), ['SP-3', 'ML-1.1', 'ML-2.1', '4.1', '4.2']);
   assert.deepEqual(
     r.items.map((x) => x.libraryKey),
-    ['agentwf', 'agentwf', 'ml', 'ml', 'sp'],
+    ['sp', 'ml', 'ml', 'agentwf', 'agentwf'],
   );
   // 全库模式 displayNo 保留各库原文编号
-  assert.deepEqual(r.items.map((x) => x.displayNo), ['4.1', '4.2', '1.1', '2.1', '3']);
+  assert.deepEqual(r.items.map((x) => x.displayNo), ['3', '1.1', '2.1', '4.1', '4.2']);
 });
 
 test('listWorks：非法库 key 抛 E_BAD_REQUEST', () => {
@@ -146,7 +146,7 @@ test("listWorks：q 命中 no / display_no / 中文标题字段", () => {
 
 test('listWorks：type 自由值过滤（含非枚举值）', () => {
   const conf = listWorks({ library: 'all', type: '顶会' });
-  assert.deepEqual(nos(conf), ['4.1', 'ML-1.1']);
+  assert.deepEqual(nos(conf), ['ML-1.1', '4.1']);
   const report = listWorks({ library: 'all', type: '预印本/技术报告' });
   assert.deepEqual(nos(report), ['4.2']);
   const classic = listWorks({ library: 'all', type: '经典' });
@@ -159,20 +159,20 @@ test('listWorks：分页 total 与 items 同源，先过滤再分页', () => {
   const p2 = listWorks({ library: 'all', pageSize: 2, page: 2 });
   assert.equal(p1.total, 5);
   assert.equal(p2.total, 5);
-  assert.deepEqual(nos(p1), ['4.1', '4.2']);
-  assert.deepEqual(nos(p2), ['ML-1.1', 'ML-2.1']);
+  assert.deepEqual(nos(p1), ['SP-3', 'ML-1.1']);
+  assert.deepEqual(nos(p2), ['ML-2.1', '4.1']);
 });
 
 test('listSections：形状含库字段，排序为库注册顺序 → sectionNo', () => {
   const items = listSections({ library: 'all' });
   const shape = items.map((x) => [x.libraryKey, x.sectionNo, x.section, x.count]);
   assert.deepEqual(shape, [
-    ['agentwf', 4, '4 LLM Agent 工作流', 2],
+    ['sp', 3, '3 信号处理', 1],
     ['ml', 1, '1 基础方法', 1],
     ['ml', 2, '2 深度方法', 1],
-    ['sp', 3, '3 信号处理', 1],
+    ['agentwf', 4, '4 LLM Agent 工作流', 2],
   ]);
-  assert.equal(items[0].libraryShort, 'AGT');
+  assert.equal(items[0].libraryShort, 'SP');
   assert.equal(items[0].libraryLabel.length > 0, true);
   // 单库作用域
   assert.deepEqual(
@@ -186,7 +186,7 @@ test('listSections：形状含库字段，排序为库注册顺序 → sectionNo
   );
 });
 
-test('getStats：旧键保留，新增键齐全；byLibrary 始终全 9 库', () => {
+test('getStats：旧键保留，新增键齐全；byLibrary 始终全 12 库', () => {
   const s = getStats({ library: 'agentwf' });
   for (const k of ['works', 'withPdf', 'needsManual', 'translatedWorks', 'segments', 'cachedSegments', 'cacheHitRate', 'tokens', 'downloadJobs', 'activeJobs']) {
     assert.ok(k in s, `stats 缺少旧键 ${k}`);
@@ -197,7 +197,7 @@ test('getStats：旧键保留，新增键齐全；byLibrary 始终全 9 库', ()
   assert.equal(s.library, 'agentwf');
   assert.equal(s.works, 2);
   assert.equal(s.sections, 1);
-  assert.equal(s.byLibrary.length, 9);
+  assert.equal(s.byLibrary.length, 12);
   const byKey = new Map(s.byLibrary.map((x) => [x.key, x]));
   assert.equal(byKey.get('agentwf').works, 2);
   assert.equal(byKey.get('ml').works, 2);
@@ -216,7 +216,7 @@ test('getStats：all 作用域合并计数，byLibrary 不受影响', () => {
   const s = getStats({ library: 'all' });
   assert.equal(s.works, 5);
   assert.equal(s.sections, 4);
-  assert.equal(s.byLibrary.length, 9);
+  assert.equal(s.byLibrary.length, 12);
   const conf = s.types.find((t) => t.value === '顶会');
   assert.equal(conf.count, 2);
   assert.deepEqual(s.years, { min: 1999, max: 2024 });
@@ -270,9 +270,9 @@ test('listDuplicateGroups：跨库同 DOI 归一组，条目带库标签', () =>
   const doiGroup = groups.find((g) => g.kind === 'doi');
   assert.ok(doiGroup, '应有一组 DOI 重复');
   assert.equal(doiGroup.key, '10.1000/dup');
-  assert.deepEqual(doiGroup.items.map((x) => x.no), ['4.1', 'ML-1.1']);
-  assert.deepEqual(doiGroup.items.map((x) => x.libraryShort), ['AGT', 'ML']);
-  assert.deepEqual(doiGroup.items.map((x) => x.displayNo), ['4.1', '1.1']);
+  assert.deepEqual(doiGroup.items.map((x) => x.no), ['ML-1.1', '4.1']);
+  assert.deepEqual(doiGroup.items.map((x) => x.libraryShort), ['ML', 'AGT']);
+  assert.deepEqual(doiGroup.items.map((x) => x.displayNo), ['1.1', '4.1']);
   // 默认库作用域内没有重复（同 DOI 的另一条在 ml，不在作用域内）
   assert.equal(listDuplicateGroups({ library: 'agentwf' }).total, 0);
   assert.throws(() => listDuplicateGroups({ library: 'nope' }), (e) => e.code === 'E_BAD_REQUEST');
