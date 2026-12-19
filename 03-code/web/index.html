@@ -3,30 +3,38 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>总览 · Agent 工作流文献管理系统</title>
+    <title>总览 · 文献工作台</title>
     <link rel="stylesheet" href="assets/app.css" />
   </head>
   <body>
     <header class="topbar">
-      <span class="brand">Agent 工作流文献管理系统</span>
+      <a class="brand" href="index.html">文献工作台<span class="brand-sub">Agent 工作流 · 多库集成</span></a>
       <span class="hint" id="statLine">加载中…</span>
       <nav>
-        <a href="index.html" class="active">总览</a>
-        <a href="settings.html">设置</a>
+        <a href="index.html" class="active" data-keep-lib>总览</a>
+        <a href="research.html" data-keep-lib>研究中心</a>
+        <a href="papers.html" data-keep-lib>论文库</a>
+        <a href="settings.html" data-keep-lib>设置</a>
         <a href="#" id="navReader">阅读器</a>
       </nav>
     </header>
 
     <div class="layout">
       <aside class="sidebar">
-        <h2>专题 · <span id="sectionCount">—</span> 个</h2>
-        <div class="section-list" id="sections"></div>
+        <section class="side-block">
+          <h2>文献库 · <span id="libTotal">—</span> 条</h2>
+          <div class="lib-switch" id="libSwitch"></div>
+        </section>
+        <details class="side-block side-fold" id="sectionFold" open>
+          <summary>专题 · <span id="sectionCount">—</span> 个</summary>
+          <div class="section-list" id="sections"></div>
+        </details>
       </aside>
 
       <main>
         <header class="hero">
-          <h1>Agent 工作流文献清单</h1>
-          <p class="lead">
+          <h1 id="heroTitle">Agent 工作流文献清单</h1>
+          <p class="lead" id="heroLead">
             聚焦 agent 工作流（agentic workflow）方向：工作流思想源流与流程编排、多智能体协作、工作流自动生成与优化，
             推理 / 工具 / 检索 / 软件工程 / 计算机使用 / 具身等各子方向工作流、训练与评测、协议与基础设施，直至 2026 年前沿。
             arXiv 条目由系统自动下载；仅有 DOI、需机构订阅的条目走浏览器直传。
@@ -38,32 +46,40 @@
             <div class="stat"><b id="statManual">—</b><span>需人工采集</span></div>
             <div class="stat"><b id="statSeg">—</b><span>已抽取段落</span></div>
           </div>
+          <div class="stat-chips" id="statChips" aria-label="切换文献库"></div>
         </header>
 
         <div class="sheet">
-          <div class="toolbar">
-            <input type="search" id="q" placeholder="搜索标题 / 作者 / 出处 / 编号 / arXiv / DOI（即时）" />
+          <div class="toolbar" id="toolbar">
+            <input type="search" id="q" placeholder="跨库搜索：标题 / 中文标题 / 作者 / 编号 / DOI" />
             <select id="type">
               <option value="">全部类型</option>
-              <option>期刊</option>
-              <option>会议</option>
-              <option>专著</option>
-              <option>预印本</option>
-              <option>非同行评审</option>
             </select>
             <select id="pdfFilter">
               <option value="">全部状态</option>
               <option value="1">仅已下载</option>
               <option value="0">仅未下载</option>
             </select>
+            <button class="lib-chip chip-toggle" id="chipHasPdf" type="button" hidden>只看已下载</button>
             <select id="sort">
               <option value="no">按编号</option>
               <option value="year">按年份</option>
               <option value="title">按标题</option>
-              <option value="updated">按更新时间</option>
+              <option value="updated">按更新</option>
             </select>
+            <button class="small" id="btnOrder" type="button" title="切换升序 / 降序">升序 ↑</button>
+            <label class="page-size">
+              <span class="hint">每页</span>
+              <select id="pageSize">
+                <option value="50">50</option>
+                <option value="100">100</option>
+                <option value="200">200</option>
+              </select>
+            </label>
             <div class="toolbar-secondary">
-              <button id="btnNextPending" title="新标签打开下一条待采集文献的原文页；装了直传脚本时，脚本会在你打开的那一页自动直传">打开下一篇待采集</button>
+              <button id="btnNextPending" title="新标签打开下一条待采集文献的原文页；打开后点油猴菜单「抓取本篇 PDF」才会补档">打开下一篇待采集</button>
+              <button id="btnDuplicates" title="扫描跨库重复条目：同 DOI 或同标题（一篇文献出现在多个库里）">重复条目</button>
+              <button id="btnEnrich" title="按题录从 Crossref / arXiv 补全 DOI 与 arXiv 编号：只采用高置信匹配，只填空字段，可先预览后写库">补全原文链接</button>
               <span class="hint" id="scriptStatus">检测直传脚本…</span>
               <button id="btnUploaderNote" title="查看直传脚本的安装与用法说明">脚本说明</button>
             </div>
@@ -71,23 +87,28 @@
             <span class="hint" id="totalLine"></span>
           </div>
 
+          <div class="sheet-note" id="pickNote" hidden></div>
+
           <div class="sheet-note" id="batchNote" hidden></div>
 
-          <table class="works">
-            <thead>
-              <tr>
-                <th style="width:64px">编号</th>
-                <th>标题 / 作者</th>
-                <th style="width:64px">年份</th>
-                <th style="width:88px">类型</th>
-                <th style="width:190px">专题</th>
-                <th style="width:120px">本地 PDF</th>
-                <th style="width:150px">操作</th>
-              </tr>
-            </thead>
-            <tbody id="rows"></tbody>
-          </table>
-          <div class="empty" id="empty" hidden>没有匹配的条目</div>
+          <div class="table-wrap">
+            <table class="works" id="worksTable">
+              <thead>
+                <tr>
+                  <th style="width: 62px">编号</th>
+                  <th class="col-lib" id="thLib" style="width: 58px" hidden>文献库</th>
+                  <th>标题 / 作者</th>
+                  <th style="width: 54px">年份</th>
+                  <th style="width: 92px">类型</th>
+                  <th style="width: 152px">专题</th>
+                  <th style="width: 126px">本地 PDF</th>
+                  <th style="width: 210px">操作</th>
+                </tr>
+              </thead>
+              <tbody id="rows"></tbody>
+            </table>
+          </div>
+          <div class="empty" id="empty" hidden></div>
 
           <div class="pager">
             <span id="pageInfo" class="hint"></span>
@@ -98,16 +119,60 @@
       </main>
     </div>
 
-    <div class="modal" id="readerPicker" hidden>
+    <dialog class="modal" id="readerPicker" closedby="any" aria-labelledby="readerPickerTitle">
       <div class="modal-card">
         <div class="modal-head">
-          <h3>选择要阅读的文献</h3>
+          <h3 id="readerPickerTitle">选择要阅读的文献</h3>
           <button class="small" id="readerPickerClose" type="button">关闭</button>
         </div>
-        <input type="search" id="readerPickerQ" placeholder="筛选编号 / 标题…" />
+        <input type="search" id="readerPickerQ" placeholder="筛选编号 / 标题…" aria-label="筛选要阅读的文献" autofocus />
         <div class="modal-list" id="readerPickerList"></div>
       </div>
-    </div>
+    </dialog>
+
+    <dialog class="modal" id="dupModal" closedby="any" aria-labelledby="dupTitle">
+      <div class="modal-card modal-wide">
+        <div class="modal-head">
+          <h3 id="dupTitle">跨库重复条目 <span class="hint" id="dupSummary"></span></h3>
+          <button class="small" id="dupClose" type="button">关闭</button>
+        </div>
+        <p class="hint" id="dupNote">
+          同一篇文献出现在多个库（或同一库的不同专题）时，按 DOI 相同 / 标题归一化相同归组。点条目进详情。
+        </p>
+        <div class="modal-list" id="dupList"></div>
+      </div>
+    </dialog>
+
+    <dialog class="modal" id="enrichModal" closedby="any" aria-labelledby="enrichTitle">
+      <div class="modal-card modal-wide">
+        <div class="modal-head">
+          <h3 id="enrichTitle">补全原文链接 <span class="hint" id="enrichScope"></span></h3>
+          <button class="small" id="enrichClose" type="button">关闭</button>
+        </div>
+        <p class="hint" id="enrichNote">
+          只处理 DOI、arXiv、链接都还空着的条目：先按标题到 Crossref 检索，再退到 arXiv。
+          标题相似度、年份、第一作者姓氏三关都过才采用；拿不准的一律留空并标为「未采用」。
+          写库只填空字段，绝不覆盖已有值。
+        </p>
+        <div class="enrich-controls">
+          <label class="hint">每批
+            <select id="enrichLimit">
+              <option value="10">10 条</option>
+              <option value="20" selected>20 条</option>
+              <option value="40">40 条</option>
+            </select>
+          </label>
+          <label class="enrich-check">
+            <input type="checkbox" id="enrichDry" checked />
+            只预览不写库
+          </label>
+          <button id="enrichRun" type="button">开始补全</button>
+          <span class="hint" id="enrichMissing"></span>
+        </div>
+        <div class="enrich-summary" id="enrichSummary" hidden></div>
+        <div class="modal-list" id="enrichList"></div>
+      </div>
+    </dialog>
 
     <script type="module" src="assets/list.js"></script>
   </body>

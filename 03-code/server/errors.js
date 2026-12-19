@@ -11,6 +11,9 @@ export const ERROR_CODES = {
   E_PATH_OUT_OF_SCOPE: { http: 403, message: '目标路径越出允许范围' },
   E_SSRF_BLOCKED: { http: 403, message: '目标地址被拒绝（私网或非 http/https）' },
   E_NO_SOURCE: { http: 422, message: '该条目没有可用的自动下载源' },
+  E_PUBLISHER_ONLY: { http: 422, message: '该条目只有出版商页面，请用浏览器下载 PDF' },
+  // 站点返回的是验证/同意/预览提示页（不是 PDF，也不等于封禁）
+  E_INTERSTITIAL: { http: 422, message: '站点返回的是提示页，请用浏览器下载 PDF' },
   E_NOT_PDF: { http: 422, message: '目标内容不是 PDF' },
   E_UNSUPPORTED: { http: 415, message: '不支持的文件类型' },
   E_TOO_LARGE: { http: 413, message: '内容超过体积上限' },
@@ -24,6 +27,7 @@ export const ERROR_CODES = {
   E_EXTRACT_FAILED: { http: 500, message: '文本抽取失败' },
   E_NEEDS_OCR: { http: 422, message: '该 PDF 无文本层，需要 OCR（本期不做）' },
   E_CANCELED: { http: 409, message: '操作已被取消' },
+  E_WORKFLOW_LIMIT: { http: 400, message: '工作流超出预算（脚本长度 / agent 数 / 运行时长）' },
   E_INTERNAL: { http: 500, message: '未分类的服务端异常' },
 };
 

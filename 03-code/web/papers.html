@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>论文库 · 文献工作台</title>
+    <link rel="stylesheet" href="assets/app.css" />
+    <link rel="stylesheet" href="assets/papers.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="index.html">文献工作台<span class="brand-sub">论文库 · 引用式建组</span></a>
+      <span class="hint" id="statLine">加载中…</span>
+      <nav>
+        <a href="index.html">总览</a>
+        <a href="research.html">研究中心</a>
+        <a href="papers.html" class="active">论文库</a>
+        <a href="settings.html">设置</a>
+      </nav>
+    </header>
+
+    <div class="layout">
+      <aside class="sidebar">
+        <section class="side-block">
+          <h2>论文分组 · <span id="projCount">—</span> 个</h2>
+          <div class="paper-projects" id="projects"></div>
+          <button class="paper-new-proj" id="newProject" type="button">＋ 新建论文分组</button>
+        </section>
+
+        <details class="side-block side-fold" id="statsFold" open>
+          <summary>本组构成</summary>
+          <dl class="kv" id="sideStats"></dl>
+        </details>
+
+        <section class="side-block paper-legend">
+          <h2>角色说明</h2>
+          <ul id="roleLegend"></ul>
+        </section>
+      </aside>
+
+      <main>
+        <header class="hero">
+          <h1 id="projTitle">论文库</h1>
+          <p class="lead" id="projLead">
+            每个分组 = 要写的一篇论文。组里的条目只是对文献库那条记录的
+            <b>引用</b>：题录、翻译、阅读进度与 PDF 都仍是文献库那一份，这里只多存「在本篇里干什么」。
+          </p>
+          <div class="stats" id="projStats"></div>
+          <p class="sheet-note" id="projNoteText" hidden></p>
+          <div class="center-box" id="centerBox" hidden></div>
+        </header>
+
+        <div class="sheet" id="sheet" hidden>
+          <div class="toolbar paper-toolbar">
+            <div class="paper-add">
+              <input type="search" id="addQ" placeholder="从文献库挑一篇：标题 / 编号 / DOI（输入即搜，回车选中第一篇）" />
+              <select id="addRole" title="添加时的写作角色"></select>
+              <div class="paper-picker" id="picker" hidden></div>
+            </div>
+            <div class="paper-filters">
+              <select id="stateFilter" title="只看某一种圈定状态"></select>
+              <label class="paper-check"><input type="checkbox" id="showDropped" /> 显示已排除</label>
+              <button id="editProject" type="button">编辑分组</button>
+            </div>
+          </div>
+
+          <section class="steps" id="stepsWrap" hidden>
+            <div class="steps-head">
+              <div class="steps-line">
+                <h2>研究步骤 · <span id="stepProgress">0/0</span></h2>
+                <button id="newStep" type="button">＋ 加一步</button>
+              </div>
+              <p class="hint" id="stepHint">进度由维护这个中心的 agent 直接改写；这里看到的「当前」就是真的在做的那一步。</p>
+            </div>
+            <div class="step-list" id="steps"></div>
+          </section>
+
+          <section class="claims" id="claimsWrap" hidden>
+            <div class="claims-head">
+              <div class="claims-line">
+                <h2>研究主张 · <span id="claimCount">0</span> 条</h2>
+                <button id="newClaim" type="button">＋ 新建主张</button>
+              </div>
+              <p class="hint" id="claimHint">一条主张 = 论文里的一个创新点 / 论断，挂上支撑它的文献与实验编号。</p>
+            </div>
+            <div id="claims"></div>
+          </section>
+
+          <div id="groups"></div>
+          <div class="empty" id="empty" hidden></div>
+        </div>
+
+        <div class="empty" id="noProject" hidden>
+          <div class="empty-title">还没有论文分组</div>
+          <div>左侧「＋ 新建论文分组」开始；内置种子命令 <code>npm run papers:seed</code> 也能一次建好 5 个方向组。</div>
+        </div>
+      </main>
+    </div>
+
+    <!-- 编辑条目（写作用三件套 + 角色 / 状态） -->
+    <dialog class="modal" id="itemModal" closedby="any" aria-labelledby="itemModalTitle">
+      <div class="modal-card modal-wide">
+        <div class="modal-head">
+          <h3 id="itemModalTitle">编辑条目</h3>
+          <button class="small" id="itemClose" type="button">关闭</button>
+        </div>
+        <div class="paper-form">
+          <div class="paper-form-grid">
+            <div class="paper-field">
+              <label for="itemRole">写作角色</label>
+              <select id="itemRole"></select>
+            </div>
+            <div class="paper-field">
+              <label for="itemState">圈定状态</label>
+              <select id="itemState"></select>
+            </div>
+            <div class="paper-field">
+              <label for="itemRead">阅读状态</label>
+              <select id="itemRead"></select>
+            </div>
+          </div>
+          <div class="paper-field">
+            <label for="itemRoleNote">承担作用（这一篇在本篇里干什么）</label>
+            <textarea id="itemRoleNote" rows="3"></textarea>
+          </div>
+          <div class="paper-field">
+            <label for="itemReuse">可复用点（公式 / 图 / 实验协议 / 数据集）</label>
+            <textarea id="itemReuse" rows="3"></textarea>
+          </div>
+          <div class="paper-field">
+            <label for="itemGap">与本文的差异 → 可创新点</label>
+            <textarea id="itemGap" rows="3"></textarea>
+          </div>
+          <div class="paper-form-foot">
+            <span class="hint" id="itemHint"></span>
+            <span class="spacer"></span>
+            <button id="itemCancel" type="button">取消</button>
+            <button class="primary" id="itemSave" type="button">保存</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- 新建 / 编辑研究步骤 -->
+    <dialog class="modal" id="stepModal" closedby="any" aria-labelledby="stepModalTitle">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="stepModalTitle">新建研究步骤</h3>
+          <button class="small" id="stepClose" type="button">关闭</button>
+        </div>
+        <div class="paper-form">
+          <div class="paper-form-grid">
+            <div class="paper-field">
+              <label for="stepSeq">序号</label>
+              <input id="stepSeq" type="number" min="1" step="1" />
+            </div>
+            <div class="paper-field">
+              <label for="stepStatus">状态</label>
+              <select id="stepStatus"></select>
+            </div>
+          </div>
+          <div class="paper-field">
+            <label for="stepTitle">这一步做什么（必填）</label>
+            <input id="stepTitle" type="text" placeholder="复现基座" />
+          </div>
+          <div class="paper-field">
+            <label for="stepDetail">具体怎么做（命令 / 数据集 / 判据 / 卡在哪）</label>
+            <textarea id="stepDetail" rows="4"></textarea>
+          </div>
+          <div class="paper-field">
+            <label for="stepOutput">产出物</label>
+            <input id="stepOutput" type="text" placeholder="复现脚本 + 结果对照表" />
+          </div>
+          <div class="paper-field">
+            <label for="stepNote">备注（阻塞原因、链接、下次从哪继续）</label>
+            <textarea id="stepNote" rows="2"></textarea>
+          </div>
+          <div class="paper-form-foot">
+            <span class="hint" id="stepHint2"></span>
+            <button id="stepCancel" type="button">取消</button>
+            <button id="stepSave" type="button" class="primary">保存</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- 新建 / 编辑分组 -->
+    <dialog class="modal" id="projModal" closedby="any" aria-labelledby="projModalTitle">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="projModalTitle">新建论文分组</h3>
+          <button class="small" id="projClose" type="button">关闭</button>
+        </div>
+        <div class="paper-form">
+          <div class="paper-field">
+            <label for="projTitleInput">标题（组名，必填）</label>
+            <input id="projTitleInput" type="text" placeholder="方向1 · 工作流优化" />
+          </div>
+          <div class="paper-field">
+            <label for="projDirection">研究方向点（一句话）</label>
+            <input id="projDirection" type="text" placeholder="LLM Agent 工作流的编排、可复现执行与结构化优化" />
+          </div>
+          <div class="paper-field">
+            <label for="projPurpose">这篇要解决什么问题 / 拿什么当创新点</label>
+            <textarea id="projPurpose" rows="3"></textarea>
+          </div>
+          <div class="paper-field">
+            <label for="projNote">备注（选文原则、进度）</label>
+            <textarea id="projNote" rows="2"></textarea>
+          </div>
+
+          <fieldset class="paper-fieldset">
+            <legend>研究中心的锚点（可只配一个，也可都配）</legend>
+            <div class="paper-field">
+              <label for="projSystemPath">系统路径（本研究的代码 / 实验基座）</label>
+              <input id="projSystemPath" type="text" placeholder="D:\智能排故Agent开发" />
+            </div>
+            <div class="paper-field">
+              <label for="projSystemLabel">系统名称（展示用，可留空）</label>
+              <input id="projSystemLabel" type="text" placeholder="智能排故 Agent 工作流内核" />
+            </div>
+            <div class="paper-field">
+              <label for="projCenterPaper">中心论文（文献库编号，如 ML-1.1；留空表示没有）</label>
+              <input id="projCenterPaper" type="text" placeholder="7.1" />
+            </div>
+            <div class="paper-field">
+              <label for="projRepo">仓库 / 工作副本路径（写论文与提交记录用）</label>
+              <input id="projRepo" type="text" placeholder="D:\智能排故Agent开发" />
+            </div>
+            <div class="paper-field">
+              <label for="projDocs">研究文档（每行一条：名称 | 路径 | 备注）</label>
+              <textarea id="projDocs" rows="3" placeholder="v3 方向 | 智能排故Agent-工作流优化方向-v3（修订）.md | 现行方向"></textarea>
+            </div>
+          </fieldset>
+          <div class="paper-form-foot">
+            <span class="hint" id="projHint"></span>
+            <span class="spacer"></span>
+            <button id="projCancel" type="button">取消</button>
+            <button class="primary" id="projSave" type="button">保存</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- 新建 / 编辑研究主张 -->
+    <dialog class="modal" id="claimModal" closedby="any" aria-labelledby="claimModalTitle">
+      <div class="modal-card modal-wide">
+        <div class="modal-head">
+          <h3 id="claimModalTitle">新建研究主张</h3>
+          <button class="small" id="claimClose" type="button">关闭</button>
+        </div>
+        <div class="paper-form">
+          <div class="paper-form-grid">
+            <div class="paper-field">
+              <label for="claimStatus">状态</label>
+              <select id="claimStatus"></select>
+            </div>
+            <div class="paper-field">
+              <label for="claimDoc">研究文档（相对仓库路径）</label>
+              <input id="claimDoc" type="text" placeholder="智能排故Agent-工作流优化方向-v3（修订）.md" />
+            </div>
+            <div class="paper-field">
+              <label for="claimExp">实验编号（逗号分隔）</label>
+              <input id="claimExp" type="text" placeholder="E-FID-001, E-SEL-002" />
+            </div>
+          </div>
+          <div class="paper-field">
+            <label for="claimTitle">主张（一句话，必填）</label>
+            <input id="claimTitle" type="text" placeholder="节点成功率不是工作流质量的代理" />
+          </div>
+          <div class="paper-field">
+            <label for="claimDetail">展开：这个论断凭什么成立 / 要证伪它需要看到什么</label>
+            <textarea id="claimDetail" rows="3"></textarea>
+          </div>
+          <div class="paper-field">
+            <label for="claimMethod">怎么验（判据 / 实验设计 / 统计口径）</label>
+            <textarea id="claimMethod" rows="3"></textarea>
+          </div>
+          <div class="paper-field">
+            <label for="claimEvidence">已有证据（观测到的现象、数字、出处）</label>
+            <textarea id="claimEvidence" rows="2"></textarea>
+          </div>
+
+          <div class="claim-links" id="claimLinksBox">
+            <div class="claim-links-head">
+              <b>关联文献</b>
+              <span class="hint">关系：支撑 / 反证 / 方法出处 / 背景</span>
+            </div>
+            <div class="claim-link-add">
+              <select id="linkItem"></select>
+              <select id="linkRelation"></select>
+              <button id="linkAdd" type="button">挂上</button>
+            </div>
+            <div class="claim-link-list" id="claimLinkList"></div>
+          </div>
+
+          <div class="paper-form-foot">
+            <span class="hint" id="claimHint2"></span>
+            <span class="spacer"></span>
+            <button id="claimCancel" type="button">取消</button>
+            <button class="primary" id="claimSave" type="button">保存</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
+    <script type="module" src="assets/papers.js"></script>
+  </body>
+</html>

@@ -80,7 +80,52 @@ export function isCaptionText(text, opts = {}) {
 }
 
 /** 数学习惯符号集（判定 is_math 用） */
-const MATH_SYMBOLS = ['=', '+', '−', '-', '×', '÷', '∑', '∫', '√', '≤', '≥', '∈', '∂', '≈', '±', '∞', '→', '⊗', '∇', 'θ', 'λ', 'α', 'β', 'σ'];
+const MATH_SYMBOLS = [
+  '=', '+', '−', '-', '×', '÷', '∑', '∫', '√', '≤', '≥', '∈', '∂', '≈', '±', '∞', '→', '⊗', '∇',
+  'α', 'β', 'γ', 'δ', 'ε', 'η', 'θ', 'κ', 'λ', 'μ', 'ν', 'ξ', 'π', 'ρ', 'σ', 'τ', 'φ', 'χ', 'ψ', 'ω',
+  'Γ', 'Δ', 'Θ', 'Λ', 'Ξ', 'Π', 'Σ', 'Φ', 'Ψ', 'Ω',
+];
+
+/** 行级判定里不算「数学符号」的字符：连字符在英文复合词里太常见（double-channel） */
+const LINE_MATH_SYMBOLS = MATH_SYMBOLS.filter((s) => s !== '-');
+
+/** 纯编号/字母编号行："I." "2.3" "A." —— 是标题残片，不能判成公式 */
+const NUMBER_ONLY_LINE = /^(?:\d+(?:\.\d+)*|[IVXLC]{1,6}|[A-Z])[.)]?$/;
+
+/**
+ * 单行「像公式」判定（段落合并阶段的保守护栏，区别于整段的 classifyRole）。
+ *
+ * 整段判据对单行碎片太严：`Z β M−1 N−1`、`k + N`、`w (n)` 这类行数字少、字母也不多，
+ * nonAlnum 与符号命中都够不到阈值，于是被当作正文并进相邻段落，整段送去翻译后
+ * 公式就变成「e N e M dβ (16) where β1 …」这种半公式半句子的译文。
+ * 这里只看形态：行窄（相对本栏版心）+ 符号/非字母比例高，命中即独立成块。
+ *
+ * @param {string} text 行文本
+ * @param {number} [widthRatio] 行宽 / 本栏版心宽（0~1）
+ * @returns {boolean}
+ */
+export function isMathLine(text, widthRatio = 1) {
+  const t = String(text || '').trim();
+  if (!t || t.length > 90) return false;
+  if (NUMBER_ONLY_LINE.test(t) || isCaptionText(t)) return false;
+  const chars = [...t];
+  const len = chars.length;
+  let alnum = 0;
+  let digits = 0;
+  let letters = 0;
+  for (const ch of chars) {
+    if (/[\p{L}\p{N}]/u.test(ch)) alnum += 1;
+    if (/\p{N}/u.test(ch)) digits += 1;
+    if (/\p{L}/u.test(ch)) letters += 1;
+  }
+  const nonAlnum = 1 - alnum / len;
+  const symbolHits = LINE_MATH_SYMBOLS.reduce((acc, s) => acc + (t.split(s).length - 1), 0);
+  const narrow = Number.isFinite(widthRatio) && widthRatio < 0.66;
+  // ① 有数学符号，且（行很短 / 非字母比例高）：`U (β) =`、`M−1 N−1`、`e N e`、`2 1 X X`
+  if (symbolHits >= 1 && (narrow || nonAlnum >= 0.3)) return true;
+  // ② 没有符号但「窄 + 全是括号/空格/短字母」：`w (n)`、`f`、`(16)`
+  return narrow && nonAlnum >= 0.4 && letters <= 4 && digits <= 6 && len <= 24;
+}
 
 const median = (arr) => {
   if (!arr.length) return 0;
@@ -258,6 +303,14 @@ export function detectColumns(lines, pageWidth, opts = {}) {
   const maxCross = opts.maxCrossShare ?? 0.35;
 
   let lastReason = 'no-gap';
+  // 逐档收集**所有**通过校验的候选，最后统一挑一个 —— 不能「首个通过就返回」。
+  // 实测 4.4 第 38 页：cap 0.4 档把右栏首行（241.9pt > 0.4×595=238.1pt）排除在窄行之外，
+  // 剩下最右的窄行是悬挂缩进的续行（x0=332.2），空段被夸大成 293.1→331.0（32.7pt），判出
+  // splitX=312；而真实栏缝是 292.2→306.8。cap 0.45 档行集完整，空段只有 294.5→304.5。
+  // 选取规则：**先取最窄的缝**（宽缝多半是「某一栏的行被整档排除」造成的假缝），
+  // 并列时取穿缝行更少的，再并列取更早的档（更严格的窄行口径）。
+  /** @type {null | {cap:number,gapStartX:number,gapEndX:number,gapPct:number,crossing:number,leftChars:number,rightChars:number,ratio:number,share:number,narrow:number}} */
+  let best = null;
   for (const cap of caps) {
     // 居中行（居中标题、作者行）不属于任何一栏，却会横跨并堵死栏缝 ——
     // 它们的中心必然贴页中心，而栏内行的中心落在四分位处，据此排除。
@@ -348,21 +401,58 @@ export function detectColumns(lines, pageWidth, opts = {}) {
       continue;
     }
 
-    Object.assign(evidence, {
-      gapStartPct: Number(((gapStartX / pageWidth) * 100).toFixed(1)),
-      gapEndPct: Number(((gapEndX / pageWidth) * 100).toFixed(1)),
+    const candidate = {
+      cap,
+      gapStartX,
+      gapEndX,
+      gapPct,
+      crossing: crossing.length,
       leftChars,
       rightChars,
-      ratio: Number(ratio.toFixed(2)),
-      sideLineShare: Number(share.toFixed(2)),
-      crossLines: crossing.length,
-      narrowLines: narrow.length,
-      widthCap: cap,
-      reason: 'ok',
-    });
-    return { columns: 2, splitX: (gapStartX + gapEndX) / 2, gapStartX, gapEndX, evidence };
+      ratio,
+      share,
+      narrow: narrow.length,
+    };
+    if (!best || betterColumnCandidate(candidate, best)) best = candidate;
   }
-  return { columns: 1, splitX: null, evidence: { ...evidence, reason: lastReason } };
+  if (!best) return { columns: 1, splitX: null, evidence: { ...evidence, reason: lastReason } };
+
+  // 文案与旧版保持一致：gapStartPct/gapEndPct 是给自测与排障看的（extract 的 evidence 数组）
+  Object.assign(evidence, {
+    gapStartPct: Number(((best.gapStartX / pageWidth) * 100).toFixed(1)),
+    gapEndPct: Number(((best.gapEndX / pageWidth) * 100).toFixed(1)),
+    leftChars: best.leftChars,
+    rightChars: best.rightChars,
+    ratio: Number(best.ratio.toFixed(2)),
+    sideLineShare: Number(best.share.toFixed(2)),
+    crossLines: best.crossing,
+    narrowLines: best.narrow,
+    widthCap: best.cap,
+    reason: 'ok',
+  });
+  return {
+    columns: 2,
+    splitX: (best.gapStartX + best.gapEndX) / 2,
+    gapStartX: best.gapStartX,
+    gapEndX: best.gapEndX,
+    evidence,
+  };
+}
+
+/**
+ * 两个候选栏缝谁更可信：**缝越窄越可信**。
+ *
+ * 宽缝几乎都是伪影 —— 某一档把整栏的行排除在窄行统计之外，剩下的行只覆盖一栏，
+ * 空段就把「栏缝 + 该栏首行缩进」一起吞掉（4.4 p38：32.7pt 的假缝 vs 14.6pt 的真缝）。
+ * 真栏缝在竖直方向上被两侧行同时夹住，宽度只受栏距影响，与行宽阈值无关。
+ *
+ * @param {{gapPct:number,crossing:number,cap:number}} a
+ * @param {{gapPct:number,crossing:number,cap:number}} b
+ */
+function betterColumnCandidate(a, b) {
+  if (a.gapPct !== b.gapPct) return a.gapPct < b.gapPct;
+  if (a.crossing !== b.crossing) return a.crossing < b.crossing;
+  return a.cap < b.cap;
 }
 
 /**
@@ -462,8 +552,25 @@ export function mergeParagraphs(orderedLines, opts = {}) {
   const blocks = [];
   let cur = null;
   for (const line of orderedLines) {
+    // 公式行独立成块：不与上下文字合并（否则公式碎片被并进正文并送翻），
+    // 也不把前后正文并进公式块。判据见 isMathLine。
+    const mst = stats.get(line.column) || {};
+    const colWidth = Math.max(1, (mst.colRight || line.x1) - (mst.marginLeft || line.x0));
+    if (isMathLine(line.text, (line.x1 - line.x0) / colWidth)) {
+      if (cur) {
+        blocks.push(cur);
+        cur = null;
+      }
+      blocks.push({ column: line.column, lines: [line], math: true });
+      continue;
+    }
     if (!cur || cur.column !== line.column) {
       if (cur) blocks.push(cur);
+      cur = { column: line.column, lines: [line] };
+      continue;
+    }
+    if (cur.math) {
+      blocks.push(cur);
       cur = { column: line.column, lines: [line] };
       continue;
     }
@@ -538,6 +645,7 @@ export function mergeParagraphs(orderedLines, opts = {}) {
       yBottom,
       fontSize,
       column: b.column,
+      math: Boolean(b.math),
     };
   });
 }
@@ -659,14 +767,19 @@ export function classifyRich(block, bodyFont, pageWidth, rules = {}, ctx = {}) {
   //  - 图里用正文字号写的短标注被判成正文（译文里混入图内词）；
   //  - 图外的短正文碎片（"2.3" 之类）又被判成标注而永久不译。
   // 有图区时按「是否落在图框内」决定：图内放宽到 ratio ≤ 1.05，图外收紧到 ≤ 0.82。
+  // 图区内文字（坐标轴 "Time（Year-Month）"、图例 "Game Agent"、示意图里的方框字）一律不送翻译：
+  // 它们已经随插图一起画回纸面，再翻一遍就是「时间（年-月） 图 1：…」这种把轴标签和图注粘住的怪句。
+  // 只按「落在图框内」判，不要求 base.isLabel —— 图里常有用正文字号写的短标注，老逻辑会漏掉。
+  const insideFigure = figRel === 'inside' && !captionLike;
   const isLabel =
-    !isCaption &&
-    base.isLabel &&
-    (figRel === 'inside'
-      ? ratio <= 1.05
-      : figRel === 'outside'
-        ? ratio <= 0.82 || captionLike
-        : ratio <= 0.92 || captionLike);
+    insideFigure ||
+    (!isCaption &&
+      base.isLabel &&
+      (figRel === 'inside'
+        ? ratio <= 1.05
+        : figRel === 'outside'
+          ? ratio <= 0.82 || captionLike
+          : ratio <= 0.92 || captionLike));
   let role = 'body';
   let tier = 'body';
   let align = 'left';
@@ -680,6 +793,11 @@ export function classifyRich(block, bodyFont, pageWidth, rules = {}, ctx = {}) {
     role = 'caption';
     tier = 'small';
     align = ctx.alignInherit || (cent ? 'center' : 'left');
+  } else if (insideFigure) {
+    // 图框里的字：由插图本身呈现，不翻译、也不再排版（前端 SheetPage 会跳过 role=figure）
+    role = 'figure';
+    tier = 'small';
+    align = 'left';
   } else if (isLabel) {
     role = 'figure-label';
     tier = 'small';
@@ -742,8 +860,23 @@ export function classifyRich(block, bodyFont, pageWidth, rules = {}, ctx = {}) {
  * @param {number} bodyFont 该页正文基准字号
  * @returns {Array} 合并后的块（浅拷贝，不修改入参元素）
  */
-export function joinContinuations(blocks, bodyFont) {
+export function joinContinuations(blocks, bodyFont, pageWidth = 0) {
   if (!Array.isArray(blocks) || blocks.length < 2) return blocks;
+  // 运行页眉（running head）不是段落：它在页顶、通栏、且**永远不以句末标点结尾**
+  // （"38 Front. Comput. Sci., 2025, 0(0): 1–42" / "Lei Wang et al. … Agents 39"）。
+  // 旧逻辑会把下面第一块以「小写或标点开头」的正文/文献并进来，于是每页首段都带着页眉文字，
+  // 既污染译文（"Front. Comput. Sci., 2025" 也被翻译）又让段首阅读顺序错乱。
+  // 判据只看形状：通栏 + 单行 + 短文本 —— 不依赖具体文字，跨刊通用。
+  const pageW = pageWidth > 0 ? pageWidth : Math.max(0, ...blocks.map((b) => b.x1 || 0));
+  const runningHead = (b) => {
+    const text = String(b.text || '').trim();
+    if (!text || text.length > 120) return false;
+    if (b.column !== 'cross') return false;
+    const lineH = Math.max(b.fontSize || 0, 6);
+    const singleLine = Math.abs((b.yTop ?? 0) - (b.yBottom ?? 0)) <= 1.7 * lineH;
+    const wide = pageW > 0 && (b.x1 ?? 0) - (b.x0 ?? 0) >= 0.55 * pageW;
+    return singleLine && wide;
+  };
   const display = (b) => bodyFont > 0 && b.fontSize >= 1.15 * bodyFont;
   // 只有「句末」标点才算结束：分号/冒号后常接同一句的后半（"…geographically distributed; there is…"），
   // 把它们当结束会让跨栏半句永远拼不回去。
@@ -751,9 +884,14 @@ export function joinContinuations(blocks, bodyFont) {
   const out = [];
   const seenCols = new Set();
   for (const b of blocks) {
+    // 公式块不参与续行拼接：拼回去就又变成「公式 + 句子」混排
+    if (b.math) {
+      out.push({ ...b });
+      continue;
+    }
     const prev = out[out.length - 1];
     const curCol = b.column || 'full';
-    if (prev) {
+    if (prev && !prev.math) {
       const pa = String(prev.text || '').trim();
       const cb = String(b.text || '').trim();
       const prevCol = prev.column || 'full';
@@ -777,7 +915,7 @@ export function joinContinuations(blocks, bodyFont) {
         !allCaps &&
         Math.abs(prev.fontSize - b.fontSize) <= Math.max(1.5, 0.08 * Math.max(prev.fontSize, b.fontSize)) &&
         (contStart || (hyphenated && /^[a-zA-Z]/.test(cb)));
-      const ok = unfinished && colOk && (titleJoin || bodyJoin);
+      const ok = unfinished && colOk && !runningHead(prev) && (titleJoin || bodyJoin);
       if (ok) {
         // 连字符断词直接去连字符（"so-" + "lution" → "solution"），其余用空格拼
         const glue = hyphenated && /^[a-zA-Z]/.test(cb) ? '' : ' ';
@@ -817,7 +955,17 @@ export function dropRepeatedMarginalia(pages, opts = {}) {
   const marginRatio = opts.marginRatio ?? 0.08;
   const minPageRatio = opts.minPageRatio ?? 0.3;
   if (pages.length < 4) return pages;
-  const norm = (t) => t.replace(/\s+/g, ' ').trim().toLowerCase();
+  // 规范化时要**抹掉页码**：运行页眉在奇数页是「Lei Wang et al. … Agents 39」、偶数页是
+  // 「34 Front. Comput. Sci., 2025, 0(0): 1–42」，只有页码在变。旧实现用整段文本做键，
+  // 同一份刊头在 20 页上出现 20 次却永远凑不够阈值（≥30% 页数），页眉全都留在正文里 ——
+  // 奇数页的窄刊头被判成 body，每页首段以「Lei Wang et al. …」开头，还会被送去翻译。
+  const norm = (t) =>
+    t
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase()
+      .replace(/^\d{1,3}\s+/, '')
+      .replace(/\s+\d{1,3}$/, '');
   const counts = new Map();
   for (const page of pages) {
     const top = page.height * (1 - marginRatio);
@@ -915,6 +1063,119 @@ function pickFigures(src, pageNo) {
   }
   if (typeof src === 'object') return src[pageNo] || null;
   return null;
+}
+
+/**
+ * 表格区识别（纯几何，不认字，确定性）。
+ *
+ * 表格与正文的几何差别很稳定：**同一基线上有 ≥3 个列簇，且连续多行共用同一批列起点**。
+ * 正文行的词距只有 2–4pt，双栏页每行也只属于一栏（栏缝在 groupLines 阶段已经切开），
+ * 所以「一行里出现 3 个以上相距 ≥6pt 的簇」基本只会是表格。
+ *
+ * 为什么要单独做：合并成段之后表格行会被 `mergeParagraphs` 拼成大段
+ * （4.4 第 17 页 `WebGPT [67] - - - - 2 1 12/2021 SayCan [79] …` 一眼是表体，
+ * 但按文字判据完全落不进任何角色），送翻后行列结构必散架。
+ *
+ * @param {Array} items 原始 items（{str,x,y,w,h,space}）
+ * @returns {Array<{x0:number,y0:number,x1:number,y1:number,rows:number,cols:number}>} 表区框
+ */
+export function detectTableRegions(items) {
+  const usable = [];
+  for (const raw of items || []) {
+    if (!raw) continue;
+    // 入参是 pdf.js 的原始 textContent.items（{transform,width,height,str}），
+    // 也可能是 groupLines 归一化后的形状（{x,y,w,h,str,space}）—— 两种都接。
+    const str = typeof raw.str === 'string' ? raw.str : '';
+    const t = Array.isArray(raw.transform) ? raw.transform : null;
+    const x = t ? Number(t[4]) : Number(raw.x);
+    const y = t ? Number(t[5]) : Number(raw.y);
+    const w = t ? Number(raw.width) || 0 : Number(raw.w) || 0;
+    const h = t ? Number(raw.height) || 0 : Number(raw.h) || 0;
+    const space = raw.space != null ? Boolean(raw.space) : str.length > 0 && !str.trim();
+    if (space || !str.trim() || !Number.isFinite(x) || !Number.isFinite(y)) continue;
+    usable.push({ str, x, y, w, h });
+  }
+  if (usable.length < 24) return [];
+  const heights = usable.map((u) => Number(u.h) || 0).filter((h) => h > 0.5).sort((a, b) => a - b);
+  const fontSize = heights.length ? heights[Math.floor(heights.length / 2)] : 10;
+  const yTol = Math.max(2, fontSize * 0.3);
+  const sorted = [...usable].sort((a, b) => b.y - a.y || a.x - b.x);
+  const bands = [];
+  for (const it of sorted) {
+    const g = bands[bands.length - 1];
+    if (g && Math.abs(it.y - g.y) <= yTol) g.items.push(it);
+    else bands.push({ y: it.y, items: [it] });
+  }
+  // 每行按「间隙 ≥6pt」切列簇
+  const rows = [];
+  for (const g of bands) {
+    const cells = [];
+    let cur = null;
+    for (const it of g.items.slice().sort((a, b) => a.x - b.x)) {
+      const w = Number(it.w) || 0;
+      if (!cur) {
+        cur = { x0: it.x, x1: it.x + w };
+      } else if (it.x - cur.x1 >= 6) {
+        cells.push(cur);
+        cur = { x0: it.x, x1: it.x + w };
+      } else {
+        cur.x1 = Math.max(cur.x1, it.x + w);
+      }
+    }
+    if (cur) cells.push(cur);
+    if (cells.length < 3) continue;
+    rows.push({ y: g.y, cells, x0: cells[0].x0, x1: cells[cells.length - 1].x1 });
+  }
+  if (rows.length < 3) return [];
+  // 列起点：同一 x（±1.5pt）在 ≥3 行里当簇起点出现，才算「列」
+  const anchorRows = new Map();
+  rows.forEach((r, i) => {
+    for (const c of r.cells) {
+      let hitKey = null;
+      for (const key of anchorRows.keys()) {
+        if (Math.abs(key - c.x0) <= 1.5) {
+          hitKey = key;
+          break;
+        }
+      }
+      if (hitKey == null) anchorRows.set(Math.round(c.x0), new Set([i]));
+      else anchorRows.get(hitKey).add(i);
+    }
+  });
+  const anchors = [...anchorRows.entries()]
+    .filter(([, set]) => set.size >= 3)
+    .map(([x]) => x)
+    .sort((a, b) => a - b);
+  if (anchors.length < 3) return [];
+  const colsOf = (r) => anchors.filter((a) => r.cells.some((c) => Math.abs(c.x0 - a) <= 1.5)).length;
+  const gapLimit = Math.max(3, fontSize * 2.6);
+  const out = [];
+  let run = [];
+  const flush = () => {
+    if (run.length >= 3) {
+      const x0 = Math.min(...run.map((r) => r.x0));
+      const x1 = Math.max(...run.map((r) => r.x1));
+      const y1 = Math.max(...run.map((r) => r.y)) + fontSize * 1.4;
+      const y0 = Math.min(...run.map((r) => r.y)) - fontSize * 1.4;
+      if (x1 - x0 > 40) out.push({ x0, y0, x1, y1, rows: run.length, cols: anchors.length });
+    }
+    run = [];
+  };
+  for (const r of rows) {
+    const prev = run[run.length - 1];
+    const strong = colsOf(r) >= 3;
+    // 表头行常把单元格文字居中（列起点对不上锚点），会被判成「弱行」；
+    // 但它紧贴表区、同样是一行 ≥3 个列簇 —— 已经进入表区后允许弱行续接，否则表头留在正文里被翻译。
+    const weakJoin = run.length >= 3 && r.cells.length >= 3 && prev && prev.y - r.y <= gapLimit;
+    if (strong || weakJoin) {
+      if (prev && prev.y - r.y > gapLimit) flush();
+      run.push(r);
+    } else {
+      flush();
+    }
+  }
+  flush();
+  return out;
 }
 
 /**
@@ -1049,16 +1310,25 @@ export function buildPagesFromRaw(rawPages, opts = {}) {
   const widths = prelim.map((p) => p.raw.width).filter((w) => w > 0);
   const firstWidth = widths.length ? widths[Math.floor(widths.length / 2)] : 0;
   const twoColPages = prelim.filter((p) => p.col.columns === 2 && p.col.splitX != null);
+  const splitTol = firstWidth * 0.04;
   let docSplitX = null;
   if (twoColPages.length >= Math.max(2, Math.ceil(prelim.length * 0.4))) {
     const xs = twoColPages.map((p) => p.col.splitX).sort((a, b) => a - b);
     const median = xs[Math.floor(xs.length / 2)];
-    const consistent = xs.every((x) => Math.abs(x - median) <= firstWidth * 0.04);
-    if (consistent) docSplitX = median;
+    // 稳健多数派，而不是「每一页都得一致」：整份文档里总有几页是少数派
+    // （作者简介页、单栏致谢页会判出 345 这种离群值）。旧实现用 every，一篇 42 页里两页离群
+    // 就让整篇的文档先验作废，于是图重的页失去 splitX 兜底、被当成单栏逐行左右拼接。
+    // 实测 4.4：39 个双栏页只有 2 页偏到 345.3，median 298.5 与容差 23.8 都成立 ——
+    // 只要 ≥75% 落在容差带内就采信。
+    const inBand = xs.filter((x) => Math.abs(x - median) <= splitTol).length;
+    if (inBand >= Math.max(2, Math.ceil(xs.length * 0.75))) docSplitX = median;
   }
   if (docSplitX != null) {
     for (const p of prelim) {
-      if (p.col.columns === 2) continue;
+      // 自判为双栏且 splitX 与文档 median 一致 → 不用管；偏离太多的也要复核
+      // （4.4 p38/p39 的 312 就是「本页判出来了，但栏缝被缩进续行夸大」）。
+      const ok = p.col.columns === 2 && p.col.splitX != null && Math.abs(p.col.splitX - docSplitX) <= splitTol;
+      if (ok) continue;
       // 图重的页（一栏大半被插图占住）侧行很少，默认阈值判不出栏；这类页的栏缝往往也不在文档 median 位置上
       // （实测 1.11 p9：本页栏缝 325.3，文档 median 300.72），沿用 median 切不干净、会把两栏同一基线的行拼成一句。
       // 所以先用放宽阈值按本页自己的直方图再判一次，判出来就用本页的 splitX/gap。
@@ -1076,9 +1346,17 @@ export function buildPagesFromRaw(rawPages, opts = {}) {
       // 这类页若沿用「单栏」就会把左右两栏同一基线的行拼成一句（产出跨两栏的烂段），
       // 因此两侧各有 3 行就沿用文档 splitX。
       if (left.length >= 3 && right.length >= 3 && share >= 0.12 && leftChars > 0 && rightChars > 0) {
+        // 栏缝两壁按本页真实行边界收紧：docSplitX 只是「缝的中点先验」。
+        // 参考文献页是悬挂缩进，左栏行尾与右栏**首行**行首才是缝壁（4.4 p38：292.2 / 306.8）；
+        // 若只给中点，groupLines 会在 ±1pt 的窄带上找缝，遇到缩进续行就切错位置。
+        const gapStartX = Math.max(...left.map((l) => l.x1));
+        const gapEndX = Math.min(...right.map((l) => l.x0));
+        const clean = gapStartX < docSplitX && gapEndX > docSplitX && gapEndX - gapStartX >= 2;
         p.col = {
           columns: 2,
           splitX: docSplitX,
+          gapStartX: clean ? gapStartX : docSplitX - 1,
+          gapEndX: clean ? gapEndX : docSplitX + 1,
           evidence: { ...p.col.evidence, strategy: 'document-prior', reason: 'ok(document-prior)', ratio: Number((leftChars / (leftChars + rightChars)).toFixed(2)), sideLineShare: Number(share.toFixed(2)) },
         };
       }
@@ -1108,8 +1386,20 @@ export function buildPagesFromRaw(rawPages, opts = {}) {
     // 这种半句片段单独送翻时，模型会自动"补全上下文"，把相邻片段的内容也译进来，
     // 译文与段落就不再一一对应（表现为相邻两段译文互相吞并、内容重复）。
     // 因此在分类之前先把「未结束 + 小写开头」的相邻块拼回去。
-    const joined = joinContinuations(blocks, bodyFont);
+    const joined = joinContinuations(blocks, bodyFont, raw.width);
     const figures = pickFigures(opts.pageFigures, raw.pageNo);
+    // 表区：整块（表题 + 表体）不送翻，前端也只显示原文，避免「表头被译成中文、数字对不上列」
+    const tableRegions = detectTableRegions(raw.items);
+    const hitsTable = (b) => {
+      if (!tableRegions.length) return false;
+      const area = Math.max(1, (b.x1 - b.x0) * (b.yTop - b.yBottom));
+      for (const r of tableRegions) {
+        const ix = Math.min(r.x1, b.x1) - Math.max(r.x0, b.x0);
+        const iy = Math.min(r.y1, b.yTop) - Math.max(r.y0, b.yBottom);
+        if (ix > 0 && iy > 0 && (ix * iy) / area >= 0.5) return true;
+      }
+      return false;
+    };
     const paras = [];
     let prevBottom = null; // 上一块底边 y（同一页，用于算 gap_pct）
     for (const b of joined) {
@@ -1120,10 +1410,41 @@ export function buildPagesFromRaw(rawPages, opts = {}) {
       // 于是拿到 `Layers of` + `control` → `ofcontrol` 这种词。段落成形后整段再扫一遍，
       // 用同一份文档词表把粘连切开（幂等：已正确的词没有连续 5 字母长串，直接原样返回）。
       if (opts.spaceVocab) cleaned = restoreSpaces(cleaned, opts.spaceVocab);
+      // 图注前面粘了图内碎片（"Time（Year-Month） Fig. 1 Illustration of …"）：切掉图框内的前缀，
+      // 只留真正的图注文字。判据保守：前缀里没有任何句末标点、且不超过 6 个词，避免切掉正文。
+      if (figures && figures.length) {
+        const m = /(?:^|\s)((?:Fig(?:ure)?\.?|图)\s*\d{1,2}[A-Za-z]?\s*[:：.．、])/.exec(cleaned);
+        if (m && m.index > 0 && m.index <= 80) {
+          const prefix = cleaned.slice(0, m.index);
+          if (!/[.;。！？]/.test(prefix) && prefix.trim().split(/\s+/).length <= 6) {
+            cleaned = cleaned.slice(m.index).trim();
+          }
+        }
+      }
       const rich = classifyRich(b, bodyFont, raw.width, opts.roleRules, {
         figureBoxes: figures,
         pageHeight: raw.height,
       });
+      // 抽取阶段已判定为公式行的块：强制成 equation，不送翻、不拆段、也不许被角色规则改成标题
+      if (b.math) {
+        rich.isMath = true;
+        rich.isLabel = false;
+        rich.isCaption = false;
+        rich.isHeading = false;
+        rich.role = 'equation';
+        rich.tier = 'body';
+        rich.align = 'center';
+      }
+      // 表区整块不送翻（表题 "Table 2 …" 也算表的一部分）：表体被 mergeParagraphs 拼成大段后
+      // 按文字判据落不进任何角色，只能靠几何（同一基线上 ≥3 个列簇、连续多行共用列起点）。
+      const tableCaption = /^\s*(?:Table|TABLE|表)\s*[1-9]/.test(cleaned) && cleaned.length <= 220;
+      if (!rich.isMath && (hitsTable(b) || (tableCaption && tableRegions.length))) {
+        rich.role = 'table';
+        rich.tier = 'small';
+        rich.isCaption = false;
+        rich.isLabel = true;
+        rich.align = 'left';
+      }
       // 页眉（running head）：贴在页面最上沿、字号又恰好偏大的行（IEEE 双栏页的
       // "14 IEEE JOURNAL OF ROBOTICS AND AUTOMATION, …"）会被 ratio 判成 section，
       // 这里按位置纠正成 header —— 否则译文栏里会把它当成一级标题渲染。
@@ -1141,7 +1462,7 @@ export function buildPagesFromRaw(rawPages, opts = {}) {
         gapPct = Math.max(0, Math.round(((prevBottom - b.yTop) / raw.height) * 1000) / 10);
       }
       prevBottom = b.yBottom;
-      const pieces = splitParagraphs(cleaned, { maxChars: paragraphChars });
+      const pieces = b.math ? [cleaned] : splitParagraphs(cleaned, { maxChars: paragraphChars });
       // **每个子段单独算 bbox**：旧代码把块级包围盒原样复制给 k 个子段，
       // 于是同一页出现 k 段共享完全相同的 bbox（全库 404 组 / 937 段）。
       // 前端按 bbox 定位时这些段会叠在同一块区域上，译文只能互相压字。
@@ -1182,9 +1503,101 @@ export function buildPagesFromRaw(rawPages, opts = {}) {
       paras,
     });
   }
+  // 参考文献是**整节**属性，不是单段属性：逐段认特征永远认不全（见 propagateReferenceSections）
+  propagateReferenceSections(out);
   // 页眉/页脚去重后再返回（只影响「重复且贴边」的文本）
   dropRepeatedMarginalia(out);
   return out;
+}
+
+/**
+ * 参考文献节的标题形态。IEEE/Elsevier 用 "References"，Springer 用 "References"/
+ * "Bibliography"，中文刊用「参考文献」，有的还带章节号（"8 References"、"VII. REFERENCES"）。
+ * 前后允许空白与冒号，但整段必须**只有**标题词 —— 正文里出现 "as shown in the references below"
+ * 这类句子不能算节标题。
+ */
+const REFERENCE_HEADING_RE =
+  /^\s*(?:(?:[0-9]{1,2}|[IVXLC]{1,6})[.)、]?\s*)?(?:references?|bibliography|literature\s+cited|works\s+cited|参考文献|引用文献)\s*[:：]?\s*$/i;
+
+/**
+ * 参考文献节的**结束**标记：作者简介、附录、致谢之后就不再是文献条目了。
+ * 4.4 这篇的第 41 页是作者简介（"Wei Zhewei received the …"），第 42 页是致谢尾 ——
+ * 若不设终止条件，整份文档后半都会被标成 reference。
+ */
+const REFERENCE_STOP_RE =
+  /^\s*(?:(?:[0-9]{1,2}|[A-Z])[.)、]?\s*)?(?:appendix|appendices|about\s+the\s+authors?|authors?'?\s+(?:biograph|information|profiles?)|biograph(?:y|ies)|作者简介|附录|致谢)\b/i;
+
+/**
+ * 作者简介的**正文特征**（不是标题）：很多刊把简介直接排在文献末尾，连节标题都没有
+ * （4.4 就是：第 41 页从 "Lei Wang is a Ph.D. candidate at Renmin University…" 直接开始）。
+ * 只靠标题匹配永远停不下来，会把整页简介也标成 reference 而不翻译。
+ */
+const REFERENCE_BIO_RE =
+  /\b(?:is|was)\s+(?:currently\s+)?(?:a|an|the)\s+(?:Ph\.?\s?D\.?|Master|Bachelor|full\s+professor|associate\s+professor|assistant\s+professor|professor|candidate|student|researcher)|\breceived\s+(?:his|her|the)\s+(?:B\.?E\.?|B\.?S\.?|M\.?S\.?|Ph\.?\s?D\.?|Master|Bachelor|degree)|\bis\s+currently\s+(?:pursuing|studying|working)|\b(?:obtained|received)\s+(?:his|her)\s+Ph\.?\s?D\.?|\bHis\s+research\s+(?:interests?|focuses?)|研究方向|博士生导师|教授|副教授/;
+
+/** 这些角色的段落永远不进「参考文献」传播（页眉页脚是跨页栏目信息，与章节无关） */
+const REFERENCE_KEEP_ROLES = new Set(['header', 'footer', 'page-number']);
+
+/**
+ * 章节级参考文献标注（就地修改 pages 里的 paras 角色）。
+ *
+ * 为什么必须做「章节级」：单段特征判定对 IEEE 综述体几乎无效 ——
+ * 条目形如 `1. Mnih V, Kavukcuoglu K, Silver D, ... arXiv preprint arXiv:1509.02971, 2015`：
+ *   · 没有出版社/卷号/页码特征（REFERENCE_RE 不命中）；
+ *   · 有编号 + 大写开头 → 被 classifyRich 判成 role='section'、tier='h2'、is_heading=1；
+ *   · 字号与正文相同（ratio≈0.996）→ 也走不进「小字号 + 年份」那条分支。
+ * 于是整页文献被当作正文送翻：模型对纯作者名列表只能原样回抄英文，
+ * 质量闸判 LOW_CJK → 严格重试一次 → 仍不合格 → 记 failed。4.4 这篇有 277 段
+ * （全文可翻段的 45%）落在文献区，每轮翻译都在这些段上白烧请求，且永远显示「失败 78 段」。
+ *
+ * 只在遇到节标题后向下传播，遇到作者简介/附录即止；不改文本，只改 role，
+ * 因此不需要 bump EXTRACTOR_VERSION（否则全库译文缓存按 extract_version 整体失效）。
+ *
+ * @param {Array<{pageNo:number, paras:Array<Object>}>} pages
+ * @returns {{pages:number, paras:number, headingPage:number|null}}
+ */
+export function propagateReferenceSections(pages) {
+  let inRefs = false;
+  let headingPage = null;
+  let pagesTouched = 0;
+  let parasTouched = 0;
+  const touched = new Set();
+  for (const page of pages) {
+    for (const para of page.paras || []) {
+      const text = String(para.text || '');
+      // 终止标记优先于标题标记：附录里的 "References" 不该重开一节
+      if (inRefs && REFERENCE_STOP_RE.test(text)) {
+        inRefs = false;
+        continue;
+      }
+      // 简介段落没有标题时靠正文特征收尾（详见 REFERENCE_BIO_RE 的说明）
+      if (inRefs && text.length > 40 && REFERENCE_BIO_RE.test(text)) {
+        inRefs = false;
+        continue;
+      }
+      if (!inRefs && REFERENCE_HEADING_RE.test(text)) {
+        inRefs = true;
+        headingPage = page.pageNo;
+        // 标题本身也归入 reference：它是节的名字，翻成中文反而让「原文照录」的条目失去参照
+        para.role = 'reference';
+        para.tier = 'h2';
+        para.isHeading = true;
+        parasTouched += 1;
+        touched.add(page.pageNo);
+        continue;
+      }
+      if (!inRefs) continue;
+      if (REFERENCE_KEEP_ROLES.has(para.role)) continue;
+      if (para.role === 'reference') continue;
+      para.role = 'reference';
+      para.tier = 'body';
+      para.isHeading = false;
+      parasTouched += 1;
+      touched.add(page.pageNo);
+    }
+  }
+  pagesTouched = touched.size;
+  return { pages: pagesTouched, paras: parasTouched, headingPage };
 }
 
 function round(n) {
@@ -1202,8 +1615,10 @@ export default {
   classifyRich,
   adjustRoleForPage,
   dropRepeatedMarginalia,
+  propagateReferenceSections,
   isCaptionText,
   splitBlockBBox,
   dedupeBBoxes,
+  detectTableRegions,
   CAPTION_MAX_CHARS,
 };

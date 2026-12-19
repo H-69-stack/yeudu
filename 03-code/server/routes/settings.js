@@ -18,11 +18,15 @@ import {
 } from '../config.js';
 import { resyncStorage } from '../services/storage.js';
 import { getStats } from '../services/artworks.js';
+import { parseInput } from '../middleware/validate.js';
 import { createLogger } from '../logger.js';
 
 const log = createLogger('settings');
 
 const FORBIDDEN_KEYS = new Set(['server.port', 'server.dbPath', 'download.downloadDir']);
+
+/** GET /stats 的查询参数：库作用域（默认 agentwf） */
+const STATS_QUERY = { library: { type: 'string', maxLength: 32 } };
 
 function persistSetting(key, value) {
   run(
@@ -149,8 +153,14 @@ export function settingsRoutes() {
     }
   });
 
-  r.get('/stats', (req, res) => {
-    res.json({ ...getStats(), config: { downloadDir: config.download.downloadDir, port: config.server.port } });
+  r.get('/stats', (req, res, next) => {
+    try {
+      // library 透传：'' → 默认库 agentwf，'all' → 全部库，其余必须是库 key（非法 key 由服务层抛 400）
+      const p = parseInput(STATS_QUERY, req.query);
+      res.json({ ...getStats(p), config: { downloadDir: config.download.downloadDir, port: config.server.port } });
+    } catch (e) {
+      next(e);
+    }
   });
 
   return r;

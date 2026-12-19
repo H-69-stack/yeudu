@@ -85,5 +85,10 @@ export function validate(schema, source = 'body') {
   };
 }
 
-/** 常用路径参数校验：编号形如 7.2 / 12.10 */
-export const WORK_NO_PATTERN = /^\d+\.\d+$/;
+/**
+ * 常用路径参数校验：编号形如
+ *   7.2 / 12.10        —— 默认库 agentwf
+ *   ML-1.1 / SP-3 / RING-4.2 —— 其他文献库（库前缀 + 库内原文编号）
+ * 只允许大写字母、数字、点与短横，天然挡住路径穿越。
+ */
+export const WORK_NO_PATTERN = /^(?:[A-Z]{2,8}-)?\d+(?:\.\d+)?$/;

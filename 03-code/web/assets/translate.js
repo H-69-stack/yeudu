@@ -2,9 +2,9 @@
  * 译文面板：按页渲染段落（原文 + 译文），点段落回调给阅读器做「跳页 + 高亮」。
  *
  * 两种排版（renderMode）：
- *  - layout（默认）：版式还原页，每页一张 .page-sheet，段落按 bbox 绝对定位（见 page-layout.js）；
+ *  - layout（默认）：版式还原页，每页一张 .page-sheet，段落按 bbox 钉位（见 page-layout.js）；
  *  - flow：原来的线性段落流，作为 bbox 缺失 / 想通读时的降级与备选。
- * 两种排版都支持「对照 / 仅译文」两档：对照 = 原文小字，仅译文 = 隐藏原文。
+ * 显示恒为「仅译文」：对照模式已删除，原文只看左侧 PDF。
  *
  * 排版：每个段按 role/tier/align 加 class（来自抽取层 classifyRich 或 AI 精排），
  * 译文按 Markdown 渲染，这样模型在翻译时输出的 # 标题、- 列表、> 引用 能真正变成结构。
@@ -16,7 +16,7 @@ import {
   createParaEl,
   pageSizeOf,
   renderDst,
-} from './page-layout.js';
+} from './page-layout.js?v=20261107-chrome3';
 
 const STORE_KEY = 'agentlit.renderMode';
 
@@ -55,33 +55,53 @@ export class TranslatePanel {
    *          getPageSize?:(pageNo:number)=>{width:number,height:number}|null,
    *          renderMode?:'layout'|'flow',
    *          renderFigure?:(pageNo:number, box:number[], canvas:HTMLCanvasElement,
-   *                         opts:{scale:number})=>Promise<boolean>}} opts
+   *                         opts:{scale:number})=>Promise<boolean>,
+   *          renderMathRegions?:(pageNo:number, items:Array<{box:number[],canvas:HTMLCanvasElement}>,
+   *                              opts:{scale:number})=>Promise<boolean>}} opts
    */
-  constructor(listEl, { onSelect, getPageSize, renderMode, renderFigure } = {}) {
+  constructor(listEl, { onSelect, getPageSize, renderMode, renderFigure, renderMathRegions } = {}) {
     this.listEl = listEl;
     this.onSelect = onSelect || (() => {});
     this.getPageSize = getPageSize || null;
     this.renderFigure = renderFigure || null;
+    this.renderMathRegions = renderMathRegions || null;
     this.figuresByPage = new Map(); // pageNo → 图区 bbox 数组（API 的 pageFigures）
-    this.mode = 'dual'; // dual | dst
+    this.mode = 'dst'; // 恒为 dst（对照模式已删除）
     this.renderMode = renderMode === 'flow' || renderMode === 'layout' ? renderMode : readSavedRenderMode();
+    this.dstZoom = 1; // 译文页面缩放（0.7~1.8）；版式页走几何缩放，线性页走 --dst-zoom 字号
     this.pages = new Map(); // pageNo → {el, page, sheet, paras}
     this.rawPages = new Map(); // pageNo → 原始 page（切换排版时重建）
     this.activeId = null;
     this._raf = 0;
-    this.listEl.classList.toggle('dst-only', this.mode === 'dst');
+    this.listEl.classList.add('dst-only');
   }
 
-  /** 对照 / 仅译文：只切 class，不重建 DOM；版式页要重排（原文行高度变了） */
-  setMode(mode) {
-    this.mode = mode === 'dst' ? 'dst' : 'dual';
-    const only = this.mode === 'dst';
-    this.listEl.classList.toggle('dst-only', only);
-    for (const { el } of this.pages.values()) el.classList.toggle('dst-only', only);
+  /**
+   * 兼容接口：对照模式已删除，无论传什么都恒为「仅译文」。
+   * reader.js 仍会调用 panel.setMode('dst')，所以方法必须保留。
+   */
+  setMode() {
+    this.mode = 'dst';
+    this.listEl.classList.add('dst-only');
+    for (const { el, sheet } of this.pages.values()) {
+      el.classList.add('dst-only');
+      if (sheet) sheet.setMode('dst');
+    }
     // 这里**不能**重建 DOM：仅译文模式由 CSS 隐藏原文行即可，
     // 重建会让正在拖动的滚动位置跳回顶部（早先 setMode 调 rerender() 的副作用）。
     this.relayoutAll();
     if (!this.pages.size) this.ensureHint();
+  }
+
+  /** 译文页面缩放：版式页走几何缩放，线性页走字号变量（0.7~1.8） */
+  setDstZoom(z) {
+    const v = Number(z);
+    if (!Number.isFinite(v)) return;
+    this.dstZoom = Math.min(1.8, Math.max(0.7, v));
+    this.listEl.style.setProperty('--dst-zoom', String(this.dstZoom));
+    for (const { sheet } of this.pages.values()) {
+      if (sheet && typeof sheet.setZoom === 'function') sheet.setZoom(this.dstZoom);
+    }
   }
 
   /** 版式 / 线性排版切换：两种结构不同，只能重建；重建后尽量留在原来的页 */
@@ -128,6 +148,8 @@ export class TranslatePanel {
     this.rawPages.clear();
     this.figuresByPage = figureMapOf(opts.pageFigures);
     for (const p of pages || []) this.appendPage(p, { silent: true });
+    // 新建的版式页校一次缩放（setZoom 内部等值短路，不会重复重排）
+    for (const rec of this.pages.values()) rec.sheet?.setZoom(this.dstZoom);
     this.ensureHint();
   }
 
@@ -225,9 +247,11 @@ export class TranslatePanel {
 
     const sheet = new SheetPage(page, {
       mode: this.mode,
+      zoom: this.dstZoom,
       getPageSize: () => this._pageSize(page),
       figures: this.figuresByPage.get(Number(page.pageNo)) || [],
       onRenderFigure: this.renderFigure,
+      onRenderMathRegions: this.renderMathRegions,
       onPick: (para) => {
         this.setActive(para.segmentId);
         this.onSelect(para);
@@ -246,7 +270,9 @@ export class TranslatePanel {
     const el = document.createElement('div');
     el.className = 'dst-page';
     el.dataset.page = String(page.pageNo);
-    if (this.mode === 'dst') el.classList.add('dst-only');
+    el.classList.add('dst-only');
+    // 线性页没有纸面几何，缩放交给 CSS 的 --dst-zoom 控制字号
+    el.classList.add('dst-linear');
     const title = document.createElement('div');
     title.className = 'dst-page-title';
     title.textContent = `第 ${page.pageNo} 页`;

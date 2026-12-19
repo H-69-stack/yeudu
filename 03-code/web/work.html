@@ -3,16 +3,18 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>条目详情 · Agent 工作流文献管理系统</title>
+    <title>条目详情 · 文献工作台</title>
     <link rel="stylesheet" href="assets/app.css" />
   </head>
   <body>
     <header class="topbar">
-      <span class="brand">Agent 工作流文献管理系统</span>
+      <a class="brand" href="index.html">文献工作台<span class="brand-sub">Agent 工作流 · 多库集成</span></a>
       <span class="hint" id="crumb">加载中…</span>
       <nav>
-        <a href="index.html">总览</a>
-        <a href="settings.html">设置</a>
+        <a href="index.html" data-keep-lib>返回清单</a>
+        <a href="research.html">研究中心</a>
+        <a href="papers.html">论文库</a>
+        <a href="settings.html" data-keep-lib>设置</a>
       </nav>
     </header>
 
@@ -20,7 +22,22 @@
       <main>
         <div class="panel" id="headPanel">
           <h2>元数据</h2>
+          <!-- 标题主行 + 中文副标题（若有），下面的纵向清单放其余元信息 -->
+          <h3 class="work-title" id="workTitle">加载中…</h3>
+          <div class="work-title-zh" id="workTitleZh" hidden></div>
           <dl class="kv" id="metaKv"></dl>
+        </div>
+
+        <div class="panel" id="introPanel" style="margin-top: 16px">
+          <h2>内容简介</h2>
+          <div id="introText" class="intro-text"></div>
+          <div class="row" style="margin-top: 10px">
+            <button id="btnIntro" class="primary small" type="button">生成简介</button>
+            <span class="hint" id="introMeta"></span>
+          </div>
+          <div class="hint" id="introHint">
+            依据题录、贡献定位与可获取的摘要生成 4–6 句中文导读，术语会先解释、尽量说人话；模型不会补充未给出的数据或结论。生成结果写入本地库，不会覆盖你手改的字段。
+          </div>
         </div>
 
         <div class="panel" id="notePanel" style="margin-top: 16px">
@@ -41,6 +58,7 @@
             <label class="btn" for="fileInput" style="display: inline-block">手动上传 PDF</label>
             <input id="fileInput" type="file" accept="application/pdf" hidden />
             <a class="btn" id="btnDoi" href="#" target="_blank" rel="noreferrer" hidden>进入网页（原文页面）</a>
+            <button id="btnEnrichWork" title="按题录在 Crossref / arXiv 检索并补全 DOI 或 arXiv 编号；只采用高置信匹配，只填空字段">自动补全链接</button>
           </div>
           <div class="hint" id="jobLine"></div>
           <div class="hint" id="manualHints" hidden></div>
@@ -73,6 +91,20 @@
         </div>
       </main>
     </div>
+
+    <dialog class="modal" id="candModal" closedby="any" aria-labelledby="candTitle">
+      <div class="modal-card modal-wide">
+        <div class="modal-head">
+          <h3 id="candTitle">候选原文链接 <span class="hint" id="candSummary"></span></h3>
+          <button class="small" id="candClose" type="button">关闭</button>
+        </div>
+        <p class="hint" id="candNote">
+          系统只在标题、年份、第一作者姓氏三关都过时才自动写入。下面是按相似度排序的候选，仅供参考：
+          点标题可打开候选原文页核对，确认后再用编辑区手动填 DOI / arXiv 并保存。
+        </p>
+        <div class="modal-list" id="candList"></div>
+      </div>
+    </dialog>
 
     <script type="module" src="assets/work.js"></script>
   </body>

@@ -13,13 +13,21 @@ import { createLogger } from '../logger.js';
 const log = createLogger('security');
 
 /**
- * @param {{allowedHosts:string[], allowedOrigins:string[], allowMultipartPaths?:RegExp[]}} opts
+ * @param {{
+ *   allowedHosts:string[],
+ *   allowedOrigins:string[],
+ *   allowMultipartPaths?:RegExp[],
+ *   extensionOriginPaths?:RegExp[],
+ * }} opts
  * @returns {(req:any,res:any,next:any)=>void}
  */
 export function securityMiddleware(opts) {
   const hosts = new Set(opts.allowedHosts.map((h) => h.toLowerCase()));
   const origins = new Set(opts.allowedOrigins.map((o) => o.toLowerCase()));
   const allowMultipartPaths = opts.allowMultipartPaths || [];
+  // 浏览器扩展专用：只有命中这些路径的写请求才允许 chrome-extension:// 来源。
+  // 默认空数组 ⇒ 扩展来源一律走原有 Origin/Referer 校验（即被拒），现有行为不变。
+  const extensionOriginPaths = opts.extensionOriginPaths || [];
 
   return function security(req, res, next) {
     // 1) Host 头白名单
@@ -36,14 +44,18 @@ export function securityMiddleware(opts) {
       // 2) Origin / Referer 校验
       const origin = req.headers.origin ? String(req.headers.origin).toLowerCase() : '';
       const referer = req.headers.referer ? String(req.headers.referer).toLowerCase() : '';
+      // 扩展来源仅对白名单路径放行：其余路径的校验逻辑一字不改
+      const allowExtension = extensionOriginPaths.some((re) => re.test(req.path));
       if (origin) {
-        if (!origins.has(origin)) {
+        const fromExtension = allowExtension && isExtensionOrigin(origin);
+        if (!origins.has(origin) && !fromExtension) {
           log.warn('origin.rejected', { origin, path: req.path });
           return next(new AppError('E_PATH_OUT_OF_SCOPE', `Origin 不被允许：${origin}`));
         }
       } else if (referer) {
         const refOrigin = safeOrigin(referer);
-        if (!refOrigin || !origins.has(refOrigin)) {
+        const fromExtension = allowExtension && isExtensionOrigin(refOrigin);
+        if (!fromExtension && (!refOrigin || !origins.has(refOrigin))) {
           log.warn('referer.rejected', { referer, path: req.path });
           return next(new AppError('E_PATH_OUT_OF_SCOPE', `Referer 不被允许：${referer}`));
         }
@@ -82,27 +94,32 @@ function safeOrigin(urlText) {
   }
 }
 
+/** 是否为 Chrome 扩展来源（chrome-extension://<32 位小写 a-p>） */
+function isExtensionOrigin(origin) {
+  return typeof origin === 'string' && /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
+}
+
+const BLOCKED_ADDRESSES = new net.BlockList();
+for (const [address, prefix, family] of [
+  ['0.0.0.0', 8, 'ipv4'], ['10.0.0.0', 8, 'ipv4'], ['100.64.0.0', 10, 'ipv4'],
+  ['127.0.0.0', 8, 'ipv4'], ['169.254.0.0', 16, 'ipv4'], ['172.16.0.0', 12, 'ipv4'],
+  ['192.0.0.0', 24, 'ipv4'], ['192.0.2.0', 24, 'ipv4'], ['192.88.99.0', 24, 'ipv4'],
+  ['192.168.0.0', 16, 'ipv4'], ['198.18.0.0', 15, 'ipv4'], ['198.51.100.0', 24, 'ipv4'],
+  ['203.0.113.0', 24, 'ipv4'], ['224.0.0.0', 4, 'ipv4'], ['240.0.0.0', 4, 'ipv4'],
+  ['::', 96, 'ipv6'], ['100::', 64, 'ipv6'], ['64:ff9b:1::', 48, 'ipv6'],
+  ['2001:2::', 48, 'ipv6'], ['2001:db8::', 32, 'ipv6'], ['fc00::', 7, 'ipv6'],
+  ['fe80::', 10, 'ipv6'], ['ff00::', 8, 'ipv6'],
+]) BLOCKED_ADDRESSES.addSubnet(address, prefix, family);
+
 /** 私网 / 保留地址判定（IPv4 + IPv6 常见段） */
 export function isPrivateAddress(ip) {
-  if (net.isIPv4(ip)) {
-    const [a, b] = ip.split('.').map(Number);
-    if (a === 127 || a === 10 || a === 0) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-    if (a >= 224) return true; // 组播/保留
-    return false;
-  }
+  if (net.isIPv4(ip)) return BLOCKED_ADDRESSES.check(ip, 'ipv4');
   if (net.isIPv6(ip)) {
     const v = ip.toLowerCase();
-    if (v === '::1' || v === '::') return true;
-    if (v.startsWith('fe80')) return true; // 链路本地
-    if (v.startsWith('fc') || v.startsWith('fd')) return true; // ULA
-    if (v.startsWith('::ffff:')) return isPrivateAddress(v.slice(7)); // IPv4-mapped
-    return false;
+    if (v.startsWith('::ffff:')) return isPrivateAddress(v.slice(7));
+    return BLOCKED_ADDRESSES.check(v, 'ipv6');
   }
-  return true; // 解析不出的一律拒绝
+  return true;
 }
 
 /**

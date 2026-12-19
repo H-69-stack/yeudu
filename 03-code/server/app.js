@@ -11,6 +11,10 @@ import { securityMiddleware } from './middleware/security.js';
 import { traceMiddleware, notFoundHandler, errorMiddleware } from './middleware/error.js';
 import { rateLimit } from './middleware/ratelimit.js';
 import { healthRoutes } from './routes/health.js';
+import { librariesRoutes } from './routes/libraries.js';
+import { enrichRoutes } from './routes/enrich.js';
+import { introRoutes } from './routes/intro.js';
+import { metricsRoutes } from './routes/metrics.js';
 import { worksRoutes } from './routes/works.js';
 import { downloadRoutes } from './routes/download.js';
 import { jobsRoutes } from './routes/jobs.js';
@@ -21,6 +25,7 @@ import { segmentRoutes } from './routes/segments.js';
 import { translateRoutes } from './routes/translate.js';
 import { layoutRoutes } from './routes/layout.js';
 import { chatRoutes } from './routes/chat.js';
+import { papersRoutes } from './routes/papers.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(HERE, '..');
@@ -41,6 +46,8 @@ export function createApp() {
       allowedOrigins: [`http://127.0.0.1:${port}`, `http://localhost:${port}`],
       // 手动上传走 multipart / 裸 PDF，属于 Content-Type 强制的显式例外
       allowMultipartPaths: [/^\/api\/works\/[^/]+\/asset$/, /^\/api\/chats\/[^/]+\/attachments$/],
+      // 仅「从本机路径入库」这一条路由接受浏览器扩展来源（chrome-extension://）
+      extensionOriginPaths: [/^\/api\/works\/[^/]+\/asset\/from-path$/],
     }),
   );
   app.use(rateLimit({ capacity: 120, refillPerMinute: 120 }));
@@ -48,6 +55,10 @@ export function createApp() {
 
   const api = express.Router();
   api.use(healthRoutes());
+  api.use(librariesRoutes());
+  api.use(enrichRoutes());
+  api.use(introRoutes());
+  api.use(metricsRoutes());
   api.use(worksRoutes());
   api.use(downloadRoutes());
   api.use(jobsRoutes());
@@ -58,6 +69,7 @@ export function createApp() {
   api.use(translateRoutes());
   api.use(layoutRoutes());
   api.use(chatRoutes());
+  api.use(papersRoutes());
   app.use('/api', api);
 
   // 浏览器直传脚本（Tampermonkey 认 .user.js 后缀；必须在静态挂载之前，且只读这一个文件）

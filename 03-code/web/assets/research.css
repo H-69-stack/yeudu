@@ -1,0 +1,232 @@
+/**
+ * 研究中心总览页样式（v13）：卡片网格 + 锚点行 + 主张进度条。
+ * 颜色与字体全部沿用 app.css 变量，本文件只做本页排版。
+ */
+
+.research-main {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 18px 22px 60px;
+}
+
+.research-main .hero {
+  padding-bottom: 8px;
+}
+
+.research-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  gap: 14px;
+  margin-top: 8px;
+}
+
+.rc-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.rc-card-bare {
+  border-style: dashed;
+}
+
+.rc-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.rc-title {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 16px;
+  line-height: 1.35;
+}
+
+.rc-tag {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.rc-tag-bare {
+  background: var(--idle);
+  color: var(--ink3);
+}
+
+.rc-dir {
+  margin: 0;
+  color: var(--ink2);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.rc-anchors {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  background: var(--accent-soft);
+  border-radius: var(--radius);
+  font-size: 12.5px;
+}
+
+.rc-anchor-row {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+}
+
+.rc-k {
+  flex: 0 0 52px;
+  color: var(--ink3);
+  font-size: 11.5px;
+}
+
+.rc-v {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rc-bar {
+  display: flex;
+  height: 5px;
+  gap: 2px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--line);
+}
+
+.rc-bar-seg {
+  display: block;
+  border-radius: 3px;
+}
+
+.rc-bar-ok {
+  background: var(--ok);
+}
+
+.rc-bar-wait {
+  background: var(--warn);
+}
+
+.rc-bar-idle {
+  background: var(--ink3);
+  opacity: 0.45;
+}
+
+.rc-bar-err {
+  background: var(--err);
+}
+
+.rc-bar-empty {
+  background: transparent;
+}
+
+.rc-metrics {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.rc-metric {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink3);
+}
+
+.rc-metric b {
+  font-size: 14px;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.rc-docs {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rc-doc-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink2);
+  font-size: 12px;
+}
+
+.rc-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.rc-open {
+  color: var(--accent);
+  font-size: 12.5px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.rc-open:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 900px) {
+  .research-main {
+    padding: 14px 14px 40px;
+  }
+
+  .research-cards {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* 步骤进度条（v14） */
+.rc-steps {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.rc-bar-steps {
+  flex: 1 1 auto;
+  min-width: 60px;
+}
+
+.rc-bar-run {
+  background: var(--run);
+}
+
+.rc-bar-err {
+  background: var(--err);
+}
+
+.rc-steps-label {
+  flex: 0 0 auto;
+  max-width: 62%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink2);
+  font-size: 12px;
+}

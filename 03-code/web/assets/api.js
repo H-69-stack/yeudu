@@ -49,6 +49,8 @@ export const api = {
   post: (path, body) => request(path, { method: 'POST', body: body ?? {} }),
   patch: (path, body) => request(path, { method: 'PATCH', body: body ?? {} }),
   put: (path, body) => request(path, { method: 'PUT', body: body ?? {} }),
+  /** 删除：204/空体也能正常返回 null（论文库删引用用） */
+  del: (path) => request(path, { method: 'DELETE' }),
   raw: request,
 };
 

@@ -52,6 +52,21 @@ test('正常文件名也被忽略：目标名由服务端按 <no>__<slug>.pdf �
   assert.match(t.relPath, /^\d+\.\d+__[a-z0-9-]{1,80}\.pdf$/);
 });
 
+test('多库编号（LW- 前缀 / 无小数点）生成的名字必须通过校验', () => {
+  // 回归：曾经用 ^\d+\.\d+__ 硬校验，导致 LW-1.19 入库时报「文件名不合法」
+  const prefixed = resolveAssetTarget({
+    work: { no: 'LW-1.19', title: 'A Survey of Model Compression and Acceleration for Deep Neural Networks' },
+  });
+  assert.equal(prefixed.relPath, 'LW-1.19__a-survey-of-model-compression-and-acceleration-for-deep-neural-networks.pdf');
+
+  const dotless = resolveAssetTarget({ work: { no: 'SP-3', title: 'On the Functions which are represented' } });
+  assert.equal(dotless.relPath, 'SP-3__on-the-functions-which-are-represented.pdf');
+
+  // 中文标题仍走 zh+hash 分支，前缀同样保留
+  const zh = resolveAssetTarget({ work: { no: 'FD-12', title: '齿轮箱故障诊断综述' } });
+  assert.match(zh.relPath, /^FD-12__zh[0-9a-f]{8}\.pdf$/);
+});
+
 test('目标绝对路径必须位于 downloadDir 内部', () => {
   const t = resolveAssetTarget({ work });
   const root = path.resolve(config.download.downloadDir);

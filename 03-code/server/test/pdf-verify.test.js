@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { assertPdfFile, countPdfPagesFromBuffer, hasPdfMagic } from '../services/pdf/meta.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agentlit-pdf-'));
@@ -64,5 +65,38 @@ test('assertPdfFile：体积不足 8KB 必须拒绝（即便魔数正确）', as
 test('assertPdfFile：读不出页数必须拒绝', async () => {
   const f = path.join(tmp, 'nopages.pdf');
   fs.writeFileSync(f, Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.from('%'.padEnd(9000, '.')), Buffer.from('\n%%EOF\n')]));
+  await assert.rejects(() => assertPdfFile(f, { minBytes: 8192 }), (e) => e.code === 'E_NOT_PDF');
+});
+
+/**
+ * 造一个「页树全在压缩对象流里」的 PDF：明文里搜不到 /Type /Pages 与 /Count。
+ * Word / LaTeX 导出的 PDF 1.7 常是这样（真样本：a-practical-guide-to-building-agents.pdf，34 页）。
+ */
+function makeObjStmPdf(pages = 7, { eof = true } = {}) {
+  const inner = `2 0 << /Type /Pages /Kids [3 0 R] /Count ${pages} >>`;
+  const packed = zlib.deflateSync(Buffer.from(inner, 'latin1'));
+  const head = Buffer.from(
+    '%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter /FlateDecode >>\nstream\n',
+    'latin1',
+  );
+  const tail = Buffer.from(
+    `\nendstream\nendobj\n${`% ${'x'.repeat(78)}\n`.repeat(120)}${eof ? '%%EOF\n' : ''}`,
+    'latin1',
+  );
+  return Buffer.concat([head, packed, tail]);
+}
+
+test('assertPdfFile：页树压在对象流里的 PDF 也要能读出页数（不再误判 E_NOT_PDF）', async () => {
+  const f = path.join(tmp, 'objstm.pdf');
+  const buf = makeObjStmPdf(7);
+  fs.writeFileSync(f, buf);
+  assert.equal(countPdfPagesFromBuffer(buf), 0, '前提：明文里确实读不出页数');
+  const out = await assertPdfFile(f, { minBytes: 8192 });
+  assert.equal(out.pageCount, 7);
+});
+
+test('assertPdfFile：对象流 PDF 被截断（没有 %%EOF）仍然拒绝', async () => {
+  const f = path.join(tmp, 'objstm-truncated.pdf');
+  fs.writeFileSync(f, makeObjStmPdf(7, { eof: false }));
   await assert.rejects(() => assertPdfFile(f, { minBytes: 8192 }), (e) => e.code === 'E_NOT_PDF');
 });

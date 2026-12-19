@@ -310,13 +310,19 @@ export function mergeHits(srcHits, dstHits, topK) {
  * 永不抛：FTS 语法错误降级 LIKE（与单篇检索同策略）。
  *
  * @param {string} query
- * @param {{topK?:number, perWork?:number, worksLimit?:number}} [opts]
+ * @param {{topK?:number, perWork?:number, worksLimit?:number, library?:string}} [opts]
+ *   library：'' / 'all'（默认）不按库过滤；给库 key 则只检索该库（未知 key 会命中 0 条，不抛错）
  * @returns {Array<{work:Object, bestScore:number, hits:Array<{segmentId:number,pageNo:number,ord:number,text:string,isHeading:boolean}>}>}
  */
 export function searchWorksAcross(query, opts = {}) {
   const topK = Math.max(1, Math.min(Number(opts.topK) || 240, 600));
   const perWork = Math.max(1, Math.min(Number(opts.perWork) || 3, 6));
   const worksLimit = Math.max(1, Math.min(Number(opts.worksLimit) || 12, 30));
+  // v7 多库：默认跨全部库检索；传具体库 key 时只在该库内找（参数化 SQL，不做字符串拼接）
+  const libRaw = String(opts.library == null ? '' : opts.library).trim();
+  const libraryKey = !libRaw || libRaw === 'all' ? null : libRaw;
+  const libFilter = libraryKey ? ' AND lw.library_key = ?' : '';
+  const libArgs = libraryKey ? [libraryKey] : [];
   const tokens = toFtsText(query).split(/\s+/).filter(Boolean);
   if (!tokens.length) return [];
   const matchExpr = buildMatchExpr(tokens);
@@ -329,10 +335,11 @@ export function searchWorksAcross(query, opts = {}) {
          FROM segments_fts
          JOIN segments s ON s.id = segments_fts.rowid
          JOIN assets a ON a.id = s.asset_id
-        WHERE segments_fts MATCH ? AND s.is_math = 0 AND s.is_label = 0
+         ${libraryKey ? 'JOIN works lw ON lw.id = a.work_id' : ''}
+        WHERE segments_fts MATCH ? AND s.is_math = 0 AND s.is_label = 0${libFilter}
         ORDER BY score ASC
         LIMIT ?`,
-      [matchExpr, topK],
+      [matchExpr, ...libArgs, topK],
     );
   } catch (e) {
     log.warn('search.works_degraded', { reason: e.message });
@@ -341,10 +348,11 @@ export function searchWorksAcross(query, opts = {}) {
               s.is_heading AS isHeading, a.work_id AS workId, 0 AS score
          FROM segments s
          JOIN assets a ON a.id = s.asset_id
-        WHERE s.is_math = 0 AND s.is_label = 0 AND s.text LIKE ?
+         ${libraryKey ? 'JOIN works lw ON lw.id = a.work_id' : ''}
+        WHERE s.is_math = 0 AND s.is_label = 0 AND s.text LIKE ?${libFilter}
         ORDER BY s.page_no ASC
         LIMIT ?`,
-      [`%${tokens[0]}%`, topK],
+      [`%${tokens[0]}%`, ...libArgs, topK],
     );
   }
 
@@ -370,9 +378,10 @@ export function searchWorksAcross(query, opts = {}) {
   const likeQ = `%${String(query).trim()}%`;
   const titleHits = all(
     `SELECT id FROM works
-      WHERE retired = 0 AND (title LIKE ? OR authors LIKE ? OR note LIKE ? OR no = ?)
+      WHERE retired = 0 AND (title LIKE ? OR IFNULL(title_zh,'') LIKE ? OR IFNULL(terms,'') LIKE ?
+            OR authors LIKE ? OR note LIKE ? OR no = ?)${libraryKey ? ' AND library_key = ?' : ''}
       LIMIT ?`,
-    [likeQ, likeQ, likeQ, String(query).trim(), worksLimit],
+    [likeQ, likeQ, likeQ, likeQ, likeQ, String(query).trim(), ...libArgs, worksLimit],
   );
   for (const t of titleHits) {
     const id = Number(t.id);
@@ -382,7 +391,11 @@ export function searchWorksAcross(query, opts = {}) {
   const ids = [...byWork.keys()];
   if (!ids.length) return [];
   const placeholders = ids.map(() => '?').join(',');
-  const works = all(`SELECT * FROM works WHERE id IN (${placeholders})`, ids);
+  // v7：列表/工具层需要库归属与库内原文编号，投影里直接带 camelCase 别名
+  const works = all(
+    `SELECT *, library_key AS libraryKey, display_no AS displayNo FROM works WHERE id IN (${placeholders})`,
+    ids,
+  );
   const assets = all(
     `SELECT work_id, page_count, file_state, extract_status FROM assets WHERE kind = 'pdf' AND work_id IN (${placeholders})`,
     ids,

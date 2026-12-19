@@ -105,6 +105,87 @@ export function assertInDownloadDir(candidatePath) {
 }
 
 /**
+ * 校验「浏览器下载文件」路径（扩展零直连入库专用，DESIGN §7）。
+ * 为什么不能复用 assertInScope：系统下载目录不在 allowedRoots() 白名单里。
+ * 校验顺序：字面（绝对路径 / .pdf / 普通文件）→ realpath（符号链接、junction 都不放过）
+ * → 必须位于 rootDir 真实路径之下（Windows 大小写不敏感）→ mtime 时间窗口。
+ * @param {string} absPath
+ * @param {{rootDir:string, maxAgeMs?:number, now?:number}} opts
+ * @returns {Promise<{realPath:string, size:number, mtimeMs:number}>}
+ * @throws {AppError} E_PATH_OUT_OF_SCOPE | E_BAD_REQUEST
+ */
+export async function assertBrowserDownloadPath(absPath, { rootDir, maxAgeMs = 0, now = Date.now() } = {}) {
+  if (typeof absPath !== 'string' || !absPath.trim()) {
+    throw new AppError('E_BAD_REQUEST', 'path 不能为空', { path: absPath ?? null });
+  }
+  if (absPath.includes('\0')) {
+    throw new AppError('E_BAD_REQUEST', '路径包含非法字符（NUL）', { path: absPath });
+  }
+  if (!path.isAbsolute(absPath)) {
+    throw new AppError('E_BAD_REQUEST', 'path 必须是绝对路径', { path: absPath });
+  }
+  if (path.extname(absPath).toLowerCase() !== '.pdf') {
+    throw new AppError('E_BAD_REQUEST', '只接受 .pdf 文件', { path: absPath });
+  }
+  if (typeof rootDir !== 'string' || !rootDir.trim()) {
+    throw new AppError('E_BAD_REQUEST', '未配置浏览器下载目录', { rootDir: rootDir ?? null });
+  }
+
+  const literal = path.resolve(absPath);
+  let st;
+  try {
+    st = await fsp.lstat(literal);
+  } catch (e) {
+    if (e.code === 'ENOENT') throw new AppError('E_BAD_REQUEST', '文件不存在', { path: absPath });
+    throw new AppError('E_BAD_REQUEST', `无法读取文件：${e.code || e.message}`, { path: absPath });
+  }
+  if (st.isSymbolicLink()) {
+    throw new AppError('E_PATH_OUT_OF_SCOPE', '不允许符号链接（可能是路径逃逸）', { path: absPath });
+  }
+  if (!st.isFile()) {
+    throw new AppError('E_BAD_REQUEST', '目标不是普通文件', { path: absPath });
+  }
+
+  // lstat 之后再做 realpath：两者必须都指向同一个不受链接欺骗的位置。
+  // （lstat 已拦下链接本身；realpath 用于把 rootDir 与文件放同一基准下比较）
+  let realPath;
+  let rootReal;
+  try {
+    realPath = await fsp.realpath(literal);
+    rootReal = await fsp.realpath(path.resolve(rootDir));
+  } catch (e) {
+    throw new AppError('E_BAD_REQUEST', '下载目录或文件无法解析为真实路径', {
+      path: absPath,
+      rootDir,
+      reason: e.code || e.message,
+    });
+  }
+  const realN = normalizeForCompare(realPath);
+  const rootN = normalizeForCompare(rootReal);
+  const prefix = rootN.endsWith(path.sep) ? rootN : rootN + path.sep;
+  if (realN !== rootN && !realN.startsWith(prefix)) {
+    throw new AppError('E_PATH_OUT_OF_SCOPE', '文件不在浏览器下载目录内', {
+      path: absPath,
+      rootDir: rootReal,
+    });
+  }
+
+  // maxAgeMs <= 0 / 未配置 ⇒ 不限制时间（显式选择，测试与离线导入都需要）
+  if (Number(maxAgeMs) > 0) {
+    const ageMs = now - st.mtimeMs;
+    if (ageMs > Number(maxAgeMs)) {
+      throw new AppError('E_BAD_REQUEST', '文件下载时间过早，超出允许的导入时间窗口', {
+        path: absPath,
+        mtimeMs: st.mtimeMs,
+        ageMs,
+        maxAgeMs: Number(maxAgeMs),
+      });
+    }
+  }
+  return { realPath, size: st.size, mtimeMs: st.mtimeMs };
+}
+
+/**
  * 判断客户端给的文件名是否「明显恶意」。
  * 注意：正常文件名也只用于日志 —— 目标名一律由服务端生成（不信任客户端）。
  * @param {string} name
@@ -149,8 +230,11 @@ export function resolveAssetTarget({ work, clientFilename }) {
     });
   }
   const relPath = buildRelPath(work);
-  // 兜底：relPath 必须严格是 `<no>__<slug>.pdf`，且 slug 只含 [a-z0-9-] 或 zh+hash
-  if (!/^\d+\.\d+__[a-z0-9-]{1,80}\.pdf$/.test(relPath) && !/^\d+\.\d+__zh[0-9a-f]{8}\.pdf$/.test(relPath)) {
+  // 兜底：relPath 必须严格是 `<no>__<slug>.pdf`（可带库前缀，如 LW-1.19__…；no 允许无小数点，如 SP-3）
+  // slug 只含 [a-z0-9-]，中文标题走 zh+sha1 前 8 位
+  const REL_PATTERN = /^(?:[A-Z]{2,8}-)?\d+(?:\.\d+)?__[a-z0-9-]{1,80}\.pdf$/;
+  const REL_ZH_PATTERN = /^(?:[A-Z]{2,8}-)?\d+(?:\.\d+)?__zh[0-9a-f]{8}\.pdf$/;
+  if (!REL_PATTERN.test(relPath) && !REL_ZH_PATTERN.test(relPath)) {
     throw new AppError('E_INTERNAL', `服务端生成的文件名不合法：${relPath}`, { relPath });
   }
   const absPath = assertInDownloadDir(path.resolve(config.download.downloadDir, relPath));
@@ -185,10 +269,10 @@ export function buildRelPath(work) {
   return name;
 }
 
-/** 从文件名反解编号：`4.13__xxx.pdf` → "4.13" */
+/** 从文件名反解编号：`4.13__xxx.pdf` → "4.13"；`ML-1.1__xxx.pdf` → "ML-1.1" */
 export function parseNoFromFilename(file) {
   const base = path.basename(String(file));
-  const m = /^(\d+\.\d+)__.+\.pdf$/i.exec(base);
+  const m = /^((?:[A-Z]{2,8}-)?\d+(?:\.\d+)?)__.+\.pdf$/i.exec(base);
   return m ? m[1] : null;
 }
 

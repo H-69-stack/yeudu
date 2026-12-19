@@ -15,7 +15,7 @@ import { AppError } from '../../errors.js';
 import { createLogger } from '../../logger.js';
 import { indexTranslation } from '../fts.js';
 import { requireEngine, engineChain, resolveModel } from './engines/registry.js';
-import { buildCacheKey } from './cacheKey.js';
+import { buildCacheKey, buildSkipKey } from './cacheKey.js';
 import { promptFingerprint, resolveTemplate, STRICT_TEMPERATURE } from './prompts.js';
 import {
   alignBatchOutput,
@@ -116,7 +116,7 @@ export function startTranslate(no, opts = {}) {
       const resumed = ensureRunner(active.id);
       resumed.canceled = false;
       resumed.ctl = new AbortController();
-      runJob(active.id, { engineIds: [engineId, ...(config.translate.fallbackEngines || [])] }).catch((e) => {
+      runJob(active.id, { engineIds: [engineId, ...(config.translate.fallbackEngines || [])], force: Boolean(opts.force) }).catch((e) => {
         log.error('translate.resume_crash', { jobId: active.id, message: e.message });
         finishJob(active.id, 'failed', e.code || 'E_INTERNAL', e.message);
         emit(active.id, 'error', { code: e.code || 'E_INTERNAL', message: e.message });
@@ -167,7 +167,7 @@ export function startTranslate(no, opts = {}) {
   if (opts.force) runner.canceled = false;
   log.info('translate.start', { jobId, no, engine: engineId, model, total, scope, tgtLang });
   // 异步跑，不阻塞 HTTP 响应（202 立刻返回 jobId）
-  runJob(jobId, { engineIds: [engineId, ...(config.translate.fallbackEngines || [])] }).catch((e) => {
+  runJob(jobId, { engineIds: [engineId, ...(config.translate.fallbackEngines || [])], force: Boolean(opts.force) }).catch((e) => {
     log.error('translate.crash', { jobId, message: e.message, stack: e.stack });
     finishJob(jobId, 'failed', e.code || 'E_INTERNAL', e.message);
     emit(jobId, 'error', { code: e.code || 'E_INTERNAL', message: e.message });
@@ -192,6 +192,29 @@ function loadSegments(job) {
     }
   }
   return all(`SELECT id, page_no, ord, role, text FROM segments WHERE ${where} ORDER BY page_no ASC, ord ASC`, params);
+}
+
+/** 该资产已标记「永久不译」的原文跳过键（text_key = sha256(规范化原文)） */
+function skipKeysForAsset(assetId) {
+  return new Set(
+    all('SELECT text_key FROM translate_skips WHERE asset_id = ?', [Number(assetId)]).map((r) => r.text_key),
+  );
+}
+
+/** scope=pages 时只看这些页的跳过记录（其他页的与本次任务无关，不该影响进度总数） */
+function skipKeysForPages(assetId, scopePages) {
+  let pages = [];
+  try {
+    pages = JSON.parse(scopePages || '[]');
+  } catch {
+    pages = [];
+  }
+  if (!pages.length) return new Set();
+  const rows = all(
+    `SELECT text_key FROM translate_skips WHERE asset_id = ? AND page_no IN (${pages.map(() => '?').join(',')})`,
+    [Number(assetId), ...pages],
+  );
+  return new Set(rows.map((r) => r.text_key));
 }
 
 /** 排序：可见页优先（|page-anchor| 升序），其次 page/ord（§9.1.3 [4]） */
@@ -267,7 +290,7 @@ async function translateBatch(batch, engineChainList, ctx) {
 }
 
 /** 主执行体 */
-async function runJob(jobId, { engineIds }) {
+async function runJob(jobId, { engineIds, force = false } = {}) {
   const job = get('SELECT * FROM translate_jobs WHERE id = ?', [jobId]);
   if (!job) return;
   const asset = get('SELECT * FROM assets WHERE id = ?', [job.asset_id]);
@@ -281,13 +304,27 @@ async function runJob(jobId, { engineIds }) {
   }
   const engine = chain[0];
 
+  // 「重试失败段」：force 语义 = 把该资产的永久不译记录清空，让被判坏的段重新过一遍 LLM。
+  // 不清的话，用户点了「全文翻译」还是那 78 段被跳过，进度条永远停在 87%，看起来就是「翻不完」。
+  if (force && job.scope === 'all') {
+    const cleared = run('DELETE FROM translate_skips WHERE asset_id = ?', [asset.id]);
+    if (cleared.changes) log.info('translate.skip_reset', { jobId, assetId: asset.id, cleared: cleared.changes });
+  }
+
   // 取段后再过一道「原文可翻性」闸：SQL 已按角色挡掉 figure-label/header/footer/page-number/
   // equation/reference，这里只兜空文本与纯符号段。被跳过的段**不计入进度总数**（否则页面永远
   // 显示未完成），也不送翻、不写缓存 —— 阅读器直接显示原文。
   const loaded = loadSegments(job);
+  // 永久不译（内容性失败的终态，见 schema.sql 的 translate_skips）：按规范化原文寻址，
+  // 与引擎/版本无关。这些段同样不计入总数 —— 否则「完成 536/614（失败 78）」会一直挂在界面上。
+  const skipRows = job.scope === 'pages' ? skipKeysForPages(asset.id, job.scope_pages) : skipKeysForAsset(asset.id);
   const segments = [];
   const skippedByCode = new Map();
   for (const seg of loaded) {
+    if (skipRows.has(buildSkipKey(seg.text))) {
+      skippedByCode.set('SKIPPED', (skippedByCode.get('SKIPPED') || 0) + 1);
+      continue;
+    }
     const verdict = assessSource(seg.text, seg.role);
     if (verdict.translatable) segments.push(seg);
     else skippedByCode.set(verdict.code, (skippedByCode.get(verdict.code) || 0) + 1);
@@ -299,6 +336,11 @@ async function runJob(jobId, { engineIds }) {
       kept: segments.length,
       skipped: Object.fromEntries(skippedByCode),
     });
+  }
+  // 进度总数以「本次真正要翻的段数」为准（SQL 口径会把永久不译段也算进去，
+  // 那样界面会永远显示 87% —— 正是用户抱怨的「半天翻译不完」）
+  if (Number(job.total_segments) !== segments.length) {
+    run('UPDATE translate_jobs SET total_segments = ? WHERE id = ?', [segments.length, jobId]);
   }
 
   const extractedVersion = asset.extract_version;
@@ -509,13 +551,39 @@ async function runJob(jobId, { engineIds }) {
         for (const i of good) doneSegments += 1;
         for (const r of rejected) {
           failedSegments += 1;
+          const seg = batch[r.i];
+          // 终态：内容性失败（体检不过 + 严格重试仍不过）按原文寻址落库，下一轮直接跳过。
+          // 只记这类失败：网络/取消/上游 5xx 不记，免得一次超时把正文永久钉死。
+          try {
+            run(
+              `INSERT INTO translate_skips(text_key, asset_id, segment_id, page_no, ord, src_text, reason, attempts, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,1,?,?)
+               ON CONFLICT(text_key) DO UPDATE SET attempts = attempts + 1, reason = excluded.reason,
+                                                   asset_id = excluded.asset_id, segment_id = excluded.segment_id,
+                                                   page_no = excluded.page_no, ord = excluded.ord,
+                                                   updated_at = excluded.updated_at`,
+              [
+                buildSkipKey(seg.text),
+                job.asset_id,
+                seg.id,
+                seg.page_no,
+                seg.ord,
+                String(seg.text || '').slice(0, 2000),
+                (r.codes || []).join(',') || 'QUALITY',
+                now,
+                now,
+              ],
+            );
+          } catch (e) {
+            log.warn('translate.skip_record_failed', { jobId, segmentId: seg.id, message: e.message });
+          }
           // 该段保持无译文（dst=null，阅读器显示原文），把证据打进日志供判断"重翻/重抽"
           log.warn('translate.quality_rejected', {
             jobId,
-            segmentId: batch[r.i].id,
+            segmentId: seg.id,
             assetId: job.asset_id,
-            page: batch[r.i].page_no,
-            ord: batch[r.i].ord,
+            page: seg.page_no,
+            ord: seg.ord,
             codes: r.codes,
             cjkRatio: r.cjkRatio,
             latinRuns: r.latinRuns,

@@ -186,6 +186,96 @@
 | 6309b5757b6c2905 | 4086 | web\settings.html |
 | 0c6219bf3e8381ea | 3542 | web\work.html |
 
+> **v6 变更（2026-11-16，论文库：引用式论文分组 + 写作用备注）**：以下 19 个文件的哈希**取代 §2 及 v3/v4/v5 节中同名行的旧值**（本节优先）。
+> 需求：文献库是全量库存（9 个库、3629 条），写论文只需要 3–5 篇核心文献；论文库与文献库必须分开，且同一文献的 PDF 只能有一份。
+> 机制：**论文库不复制题录、不复制 PDF**——`paper_items` 只存 `work_id` 引用 + 写作用备注，PDF/译文/阅读进度全部来自文献库那一条 `works`（`storage/pdfs/<no>__<slug>.pdf`）。同一篇挂进两个分组时 `works`、`assets` 各仍 1 行，删引用/删分组都不碰实体。
+> schema **v12**（迁移已在真实库执行，自动备份 `data/backup/app-20261116-v11-111500.db`）：新增 `paper_projects`（id,key UNIQUE,title,direction,purpose,status,sort_no,note,created_at,updated_at）与 `paper_items`（id,project_id,work_id,role,state,role_note,reuse,gap,read_status,priority,created_at,updated_at，`UNIQUE(project_id,work_id)`、FK 均 ON DELETE CASCADE）+ 索引 `idx_paper_items_project`、`idx_paper_items_work`、`idx_paper_projects_sort`。`PAPER_DDL` 常量同时存在于 `schema.sql` 与 `migrate.js`（逐字一致），`TARGET_VERSION` 11→12，新增 `schemaNeedsV12()` 与 `repairV12` 补跑分支。
+> 后端：新增 `services/papers.js`（`PAPER_ROLES` core/method/baseline/context = 按写作角色分节；`ITEM_STATES` candidate/picked/dropped；`READ_STATES` unread/skimming/read/extracted；`listProjects/getProject/createProject/patchProject/deleteProject/addItem/patchItem/deleteItem/papersOverview`；`counts.total` 不含 dropped）；新增 `routes/papers.js`（`GET /api/papers/taxonomy|overview|projects`、`POST /api/papers/projects`、`GET|PATCH|DELETE /api/papers/projects/:key`、`POST /api/papers/projects/:key/items`、`PATCH|DELETE /api/papers/items/:id`）；`app.js` 挂载 `papersRoutes()`。
+> 前端：新增 `web/papers.html` + `assets/papers.js` + `assets/papers.css`（左侧分组列表 / 按写作角色分四节 / 搜索库内任意文献一键引用 / 写作用三件套「承担作用·可复用点·与本文差异(创新点)」/ 圈定状态与阅读状态徽章 / 读 PDF 直接跳 `reader.html?no=`）；`api.js` 增 `api.del`；index/work/reader/settings 四个页面的导航加「论文库」入口。
+> 种子：`server/cli/seed-papers.js`（`--mode=dry-run|merge`，幂等）已写入 5 个分组 32 条候选——`d1-wf` 工作流优化 8 条、`d2-edge` 轻量化与边缘部署 7 条、`d3-sp` 信号处理 6 条、`d4-ring` 导电滚动式接触环 6 条、`fusion` 四方向融合 5 条（同一篇论文的 4 个创新点）。`package.json` 加 `papers:seed` / `papers:seed:apply`。
+> **修复（测试安全，重要）**：`node --test` 无参数发现会匹配 `data/_tmp/extract-test.mjs`，该脚本以 `AGENTLIT_DB || 'data/app.db'` 打开**真实库**并执行迁移 + 对真实 asset 抽取/翻译，导致跑测试污染生产数据；已改名 `data/_tmp/extract-probe.mjs` 使其不再被匹配。`server/test/attachments-multimodal.test.js` 原本硬编码 `openDb('data/app.db')`，改为 `mkdtemp` 临时库（`AGENTLIT_DB`/`AGENTLIT_DOWNLOAD_DIR` + `ensureDirs` + `migrate` + 自带一条 works 夹具）。
+> 验证：`node --test` 全绿 **419/419**，且跑完真实库字节级不变；v11→v12 迁移后 works 3629 / assets 38 / segments 10544 / translations 8161 / chats 135 / messages 184 全部不变；`GET /api/papers/overview` → 5 组 32 条引用、27 篇不同文献、24 条有 PDF、5 篇跨组共享；API 冒烟（建引用 #33 → 删除 → 计数回到 7）通过。
+>
+> | sha256[:16] | bytes | file |
+> |---|---|---|
+> | c348d371b6889ad3 | 25367 | server\schema.sql |
+> | 19de13128ca02857 | 29499 | server\migrate.js |
+> | 0184210c7f9458a3 | 4005 | server\app.js |
+> | 272e6d4ee34f8609 | 19402 | server\services\papers.js（新增） |
+> | bc9d28fd1f518d90 | 4270 | server\routes\papers.js（新增） |
+> | 8b6d65ee2dd81c1d | 19089 | server\cli\seed-papers.js（新增） |
+> | e6ea2c2cffd9edcb | 12778 | server\test\papers.test.js（新增） |
+> | 5e141724392e631f | 5501 | server\test\chat-core-migration.test.js |
+> | bcfa40ac7878faff | 25287 | server\test\importer-multilib.test.js |
+> | d8a116ba1d486344 | 7401 | server\test\attachments-multimodal.test.js |
+> | 09056c4aea32b7ab | 6651 | web\papers.html（新增） |
+> | 8d7bd4ce490fb327 | 18730 | web\assets\papers.js（新增） |
+> | 47da37a959c4ba16 | 8466 | web\assets\papers.css（新增） |
+> | faa5a164d2039965 | 2730 | web\assets\api.js |
+> | 20b788bfcb12af76 | 8306 | web\index.html |
+> | 96a267b962978c1e | 5381 | web\work.html |
+> | 30ec34343b1b24d7 | 12386 | web\reader.html |
+> | 20842c4c8e1df6be | 9538 | web\settings.html |
+> | feea43ecddde4a50 | 1579 | package.json |
+
+> **v8 变更（2026-11-17，研究中心改为「1 基座 + 3 拼接件 + 20 篇学习清单」+ 研究步骤板）**：以下 14 个文件的哈希**取代 §2 及 v3–v7 节中同名行的旧值**（本节优先）。
+> 需求：研究中心不该只是「一组文献」，而要能说明**围绕哪 1 篇基座论文做创新**——基座尽可能 2023 后、越新越好，拼接件优先 2025 后；其余文献拆成「学习清单（必读 5 + 延伸 15）」。同时中心必须能让 agent **直接维护「做到哪一步」**，页面可见。
+> 机制：`paper_items.role` 的语义换成 `core` 基座论文（1 篇）/ `method` 拼接件（N 篇）/ `baseline` 学习清单·必读（5 篇）/ `context` 学习清单·延伸（15 篇）。**role 键沿用旧四值**，因为 `paper_items.role` 有 `CHECK (role IN ('core','method','baseline','context'))`，改 CHECK 要重建表并牵动 `paper_claim_links` 外键；改语义不改键，`ROLE_ORDER_SQL` 天然按这四节排。
+> schema **v14**（真实库已迁移，自动备份 `data/backup/app-20261117-v13.db`）：新增 `paper_steps`（`project_id` FK ON DELETE CASCADE、`seq`、`title`、`detail`、`output`、`status` CHECK(todo/doing/done/blocked)、`note`、`started_at`、`done_at`、`created_at`、`updated_at`）+ 索引 `idx_paper_steps_project(project_id,seq)`。`PAPER_STEPS_DDL` 在 `schema.sql` 与 `migrate.js` 逐字一致；`TARGET_VERSION` 13→14，新增 `schemaNeedsV14()` 与 `repairV14` 补跑分支。
+> 后端：`services/papers.js` 增 `STEP_STATUSES`、`paperTaxonomy().stepStatuses`、`stepStatsOf()`（total/done/doing/blocked/todo/progress/current，`current` 优先 doing）、`listSteps/listStepsById/createStep/patchStep/deleteStep`（进 doing 补 `started_at`、进 done 补 `done_at` 且补 `started_at`、退回 todo/blocked 清 `done_at`）；`getProject()` 返回增加 `steps` 与 `stepStats`；`centersOverview()` 每卡带 `stepStats`，`lastActivityAt` 纳入 `paper_steps.updated_at`，`total` 增加 `steps`/`stepsDone`。`routes/papers.js` 增 `GET|POST /api/papers/projects/:key/steps`、`PATCH|DELETE /api/papers/steps/:id`。
+> 种子：`server/cli/seed-papers.js` 重写为「每中心 24 条 = 基座 1 + 拼接件 3 + 必读 5 + 延伸 15 + 8 步」，并改成 **upsert**——已存在条目按计划改角色/文案（不报冲突）、计划外旧条目标 `dropped`（可恢复）、步骤按 `(分组, seq)` 幂等更新；`applyCenter()` 额外补空着的中心论文（`centerPaperNo` = 该中心的基座）。真库执行结果：新建条目 87、改角色 33、标排除 2、步骤新建 40、主张仍 3 条 7 链接；purpose/
+ote 由种子同步成新口径，第二次运行 0 改动（幂等）。
+> 前端：`web/papers.html` 增「研究步骤」区（`#stepsWrap`/`#stepProgress`/`#newStep`/`#steps`）与步骤模态 `#stepModal`（序号、状态、标题、具体做法、产出物、备注）；`web/assets/papers.js` 增 `renderSteps/stepRow/cycleStepStatus/openStepModal/closeStepModal/saveStep/removeStep`（点圆点 = 未开始→进行中→已完成），`itemRow` 角色徽章直接用 taxonomy 的新标签；`web/assets/papers.css` 增 `.step-*` 全套样式（当前步左侧 accent 竖条、完成步淡绿底 + 标题划线、blocked 红底）；`web/assets/research.js` 卡片增 `stepLine()` 分段进度条与「步骤 0/8 · 当前：读透基座」，`research.css` 增 `.rc-steps/.rc-bar-steps/.rc-bar-run/.rc-bar-err/.rc-steps-label`。
+> 修复：`papers.test.js` 的角色标签断言改为新四节；索引断言补 `idx_paper_steps_project`；三个测试的 `TARGET_VERSION` 13→14。
+> 验证：`npm test` **441 pass / 0 fail**（7.0s）；API 冒烟（建临时组→建两步→PATCH doing 得 `startedAt`→`stepStats{total:2,done:0,doing:1,current:'冒烟第一步'}`→删组回到 5 个中心）；headless Chrome 截图确认 `papers.html?p=d1-wf` 显示「24 篇 / 研究步骤 · 0/8 / 8 步卡片」、`research.html` 显示「5 中心 / 5 已设锚点 / 0/40 步骤 / 3 主张」。
+>
+> | sha256[:16] | bytes | file |
+> |---|---|---|
+> | 5237a8564b263497 | 32192 | server\schema.sql |
+> | 14ecd58e71061ec8 | 36121 | server\migrate.js |
+> | 3fed54f0b46786b2 | 43930 | server\services\papers.js |
+> | b0a14f96521d17e8 | 7674 | server\routes\papers.js |
+> | 5c1671c76253771f | 42746 | server\cli\seed-papers.js |
+> | 2717f6c13894736b | 13219 | server\test\papers.test.js |
+> | 511690da35165372 | 9841 | server\test\papers-center.test.js |
+> | 8a08c41b6158a87e | 7838 | server\test\papers-steps.test.js（新增） |
+> | d2ac8fe19f8998ca | 5501 | server\test\chat-core-migration.test.js |
+> | 3945d508e115d969 | 13935 | web\papers.html |
+> | 558855947727abd1 | 36721 | web\assets\papers.js |
+> | 19ce642c8d5081e4 | 15131 | web\assets\papers.css |
+> | 2c80d3ac8dce1b32 | 6681 | web\assets\research.js |
+> | 0ee7e10d4c4de6c7 | 3386 | web\assets\research.css |
+> **v7 变更（2026-11-16，研究中心：分组挂锚点 + 研究主张）**：以下 18 个文件的哈希**取代 §2 及 v3/v4/v5/v6 节中同名行的旧值**（本节优先）。
+> 需求：论文库的分组只有「标题 + 一组文献」，不够用；每个研究方向都要有**一个研究中心的中心基础**——一套在跑的系统，或一篇中心论文，或两者，之后其余研究都按这个模式建，并且文献要能与研究文档、实验、阅读进度联动。
+> 机制：分组升级为「研究中心」= 锚点（`center_system_path` / `center_system_label` / `center_paper_work_id`）+ 仓库（`repo_path`）+ 研究文档（`docs` JSON）+ **研究主张表** `paper_claims`（一条主张 = 论文里的一个创新点/论断，带 `status` planned/exploring/supported/refuted/dropped、`method` 怎么验、`evidence` 已有证据、`exp_refs` 实验编号、`doc_ref` 文档路径）与 **主张-文献链接** `paper_claim_links`（relation = evidence/contrast/method/background）。中心论文仍只是 `works.id` 引用，不复制题录；链接只建立关系，不改文献库。
+> schema **v13**（真实库已迁移，自动备份 `data/backup/app-20261116-v12.db`）：`paper_projects` ALTER 追加 5 列；新增 `paper_claims`、`paper_claim_links`（`UNIQUE(claim_id,item_id)`，FK 均 ON DELETE CASCADE）；索引 `idx_paper_claims_project`、`idx_paper_claim_links_claim`、`idx_paper_claim_links_item`。`PAPER_CENTER_DDL` 同时存在于 `schema.sql` 与 `migrate.js`（逐字一致），`TARGET_VERSION` 12→13，新增 `schemaNeedsV13()` 与 `repairV13` 补跑分支。
+> 后端：`services/papers.js` 增 `CLAIM_STATUSES`、`CLAIM_RELATIONS`、`PROJECT_SELECT`（LEFT JOIN 中心论文）、`listClaims/getProject(含 claims)/createClaim/patchClaim/deleteClaim/linkClaim/unlinkClaim`、`centersOverview()`（总览计数：centers/withAnchor/claims/supported/docs）；`mapItem` 的 `work` 投影增加 `lastReadAt/translatedPages/segmentCount`（阅读进度与翻译联动，只读）。`routes/papers.js` 增 `GET /api/papers/centers`、`GET|POST /api/papers/projects/:key/claims`、`PATCH|DELETE /api/papers/claims/:id`、`POST /api/papers/claims/:id/links`、`DELETE /api/papers/claims/:id/links/:itemId`。
+> 前端：新增 `web/research.html` + `assets/research.js` + `assets/research.css`（**研究中心总览**：每个中心一卡，含锚点、主张进度条、文献数/待圈定/主张已支撑/文档数、最近活动，点击进 `papers.html?p=<key>`）；`papers.html` 增锚点区 `#centerBox`（系统基座 / 中心论文 / 仓库 / 研究文档）与主张区 `#claimsWrap`（状态徽章 + 展开 + 关联文献 chips + 编辑/删除），分组模态增锚点字段组（`projSystemPath`/`projSystemLabel`/`projCenterPaper`/`projRepo`/`projDocs`「名称 | 路径 | 备注」每行一条）；`papers.css` 增 `.center-*`/`.claim-*`/`.paper-fieldset`；index/work/reader/settings 导航加「研究中心」。
+> 种子：`seed-papers.js` 增 `center`/`repoPath`/`docs`/`claims` 字段与 `projectInput()`/`applyCenter()`（**只补空字段，不覆盖用户已改**）；主张按 title 幂等，链接按 (claim,item) 幂等。已写入 `d1-wf`：锚点 `D:\智能排故Agent开发`（智能排故 Agent（PHM 工作流内核））、仓库 `…\magent-main`、3 份研究文档（v3 方向 / v2 研发执行方案 / 工作流机制详解）、3 条主张（C1 节点成功率不是质量代理 / C2 保真必须保序且就近施加 / C3 重叠集中在前缀，学分应锚定）与 7 条主张-文献链接。
+> **修的两处前端 bug**：①`.toolbar-secondary` 在 `app.css` 里是**容器**类（`width:100%` + 上边框），被误用在 6 个按钮上 → `#newClaim` 撑满整行、h2 被挤成竖排；已全部去掉该类。②`papers.css` 的 `.paper-toolbar{position:relative}` 覆盖了 `.toolbar` 的 `position:sticky` 但没覆盖 `top:var(--topbar-h)`，导致工具条相对下移 50px、压住「研究主张」标题；改为只留 `flex-wrap:wrap`。
+> 验证：`npm test` **431/431**；真实库 v13、works 3629 / assets 38 不变、paper_items 35、paper_claims 3、paper_claim_links 7；`GET /api/papers/centers` → `{"centers":5,"withAnchor":1,"claims":3,"supported":0,"docs":3}`；headless Chrome 验证两页（research 页 5 张卡、papers 页锚点区与 3 条主张正常排版）。
+>
+> | sha256[:16] | bytes | file |
+> |---|---|---|
+> | c90b2dc491613b2a | 30209 | server\schema.sql |
+> | 965674b7423fd4fb | 34000 | server\migrate.js |
+> | 2621f2419f1fb2a6 | 36527 | server\services\papers.js |
+> | a7d2ea416ca5ac4b | 6589 | server\routes\papers.js |
+> | 4476f4f490b69ae3 | 27434 | server\cli\seed-papers.js |
+> | 4eaa8091760d6dd2 | 9841 | server\test\papers-center.test.js（新增） |
+> | f8ac41db87d6df55 | 12963 | server\test\papers.test.js |
+> | 54a1039c772a4a42 | 5501 | server\test\chat-core-migration.test.js |
+> | d21f249ea030b304 | 11527 | web\papers.html |
+> | 90f055bbcd172e08 | 31240 | web\assets\papers.js |
+> | 86fe37330fdc4770 | 12639 | web\assets\papers.css |
+> | bbeef36c6f92afe5 | 1655 | web\research.html（新增） |
+> | 50c7b2f660a57972 | 5271 | web\assets\research.js（新增） |
+> | 2e3b0e7dac14fc54 | 2959 | web\assets\research.css（新增） |
+> | a5cf2c3d9107abfd | 8370 | web\index.html |
+> | f3172f6412a56a0e | 9602 | web\settings.html |
+> | b426ebd36123f39e | 5431 | web\work.html |
+> | b3676de25b5cf265 | 12436 | web\reader.html |
+
 ## 3. 已知的半成品 / 未完成项 已知的半成品 / 未完成项
 
 - 真实 LLM 引擎（DeepSeek/Gemini/Claude）**零真实调用**：无 key，流式解析与 usage 记账只有代码，没有执行证据。

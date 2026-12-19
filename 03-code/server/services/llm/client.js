@@ -21,6 +21,8 @@ const DEFAULTS = {
   gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta', protocol: 'gemini' },
   claude: { baseUrl: 'https://api.anthropic.com/v1', protocol: 'anthropic' },
   local: { baseUrl: 'http://127.0.0.1:11434/v1', protocol: 'openai-chat' },
+  // 同济大学智能体平台（OpenAI 兼容网关，Bearer 鉴权；见 2026-11 短信/文档）
+  tongji: { baseUrl: 'https://agi.tongji.edu.cn/v1', protocol: 'openai-chat' },
 };
 
 /**

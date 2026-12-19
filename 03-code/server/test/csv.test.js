@@ -54,11 +54,11 @@ test('normalizeSection：拆序号与全称，缺序号告警', () => {
   assert.ok(r.warning);
 });
 
-test('readCsvRecords：真实 CSV 的 13 列映射（424 行，321 条含 arXiv，22 专题）', () => {
+test('readCsvRecords：真实 CSV 的 13 列映射（477 行，374 条含 arXiv，23 专题）', () => {
   const { records, warnings } = readCsvRecords();
-  assert.equal(records.length, 424);
-  assert.equal(records.filter((r) => r.arxivId).length, 321);
-  assert.equal(new Set(records.map((r) => r.sectionNo)).size, 22);
+  assert.equal(records.length, 477);
+  assert.equal(records.filter((r) => r.arxivId).length, 374);
+  assert.equal(new Set(records.map((r) => r.sectionNo)).size, 23);
   assert.deepEqual(warnings, []);
   const first = records[0];
   assert.equal(first.no, '1.1');

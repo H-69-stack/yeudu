@@ -249,6 +249,65 @@ export class Viewer {
     return true;
   }
 
+  /**
+   * 一页上的多个区域一次渲染：整页画进离屏画布，再按 bbox 裁到各自 canvas。
+   * 公式段是逐行的（一页几十个），每个都走 renderRegion 会把整页重复渲染几十遍。
+   * @param {number} pageNo 1-based
+   * @param {Array<{box:[number,number,number,number], canvas:HTMLCanvasElement}>} items
+   * @param {{scale?:number}} [opts]
+   * @returns {Promise<boolean>}
+   */
+  async renderMathRegions(pageNo, items, opts = {}) {
+    if (!this.doc || !Array.isArray(items) || !items.length) return false;
+    const page = await this.doc.getPage(pageNo);
+    const base = page.getViewport({ scale: 1 });
+    const pageH = base.height;
+    const scale = Math.min(4, Math.max(0.25, Number(opts.scale) || this.scale));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const viewport = page.getViewport({ scale });
+    const off = document.createElement('canvas');
+    off.width = Math.max(1, Math.round(viewport.width * dpr));
+    off.height = Math.max(1, Math.round(viewport.height * dpr));
+    const octx = off.getContext('2d');
+    if (!octx) return false;
+    octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    octx.clearRect(0, 0, off.width, off.height);
+    await page.render({ canvasContext: octx, viewport }).promise;
+
+    let painted = 0;
+    for (const it of items) {
+      const canvas = it && it.canvas;
+      const box = it && it.box;
+      if (!canvas || !Array.isArray(box) || box.length !== 4) continue;
+      const [bx0, by0, bx1, by1] = box.map(Number);
+      if (![bx0, by0, bx1, by1].every(Number.isFinite)) continue;
+      const x0 = Math.min(bx0, bx1);
+      const x1 = Math.max(bx0, bx1);
+      const y0 = Math.min(by0, by1);
+      const y1 = Math.max(by0, by1);
+      const wPt = Math.max(0.5, x1 - x0);
+      const hPt = Math.max(0.5, y1 - y0);
+      canvas.width = Math.max(1, Math.round(wPt * scale * dpr));
+      canvas.height = Math.max(1, Math.round(hPt * scale * dpr));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(
+        off,
+        x0 * scale * dpr,
+        (pageH - y1) * scale * dpr,
+        wPt * scale * dpr,
+        hPt * scale * dpr,
+        0,
+        0,
+        canvas.width,
+        canvas.height,
+      );
+      painted += 1;
+    }
+    return painted > 0;
+  }
+
   trackCurrentPage() {
     if (!this.pageEls.size) return;
     const top = this.scrollHost.scrollTop;

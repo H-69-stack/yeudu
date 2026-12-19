@@ -21,11 +21,13 @@ export const DEFAULT_MODELS = {
   openai: 'gpt-4o-mini',
   gemini: 'gemini-2.0-flash',
   claude: 'claude-3-5-sonnet-latest',
+  // 同济大学网关：模型名必须与平台「模型广场」里的 Model ID 完全一致
+  tongji: 'DeepSeek-V4.1-Flash',
   mock: 'mock-v2',
 };
 
 /** 引擎 → provider（密钥、baseUrl 从 provider 配置取） */
-const PROVIDER_OF = { deepseek: 'deepseek', qwen: 'qwen', openai: 'openai', gemini: 'gemini', claude: 'claude', mock: 'mock' };
+const PROVIDER_OF = { deepseek: 'deepseek', qwen: 'qwen', openai: 'openai', gemini: 'gemini', claude: 'claude', tongji: 'tongji', mock: 'mock' };
 
 /** 是否启用假引擎（测试/自测用；生产默认关） */
 export function mockEnabled() {
@@ -68,6 +70,7 @@ function buildEngines() {
   const map = new Map();
   map.set('deepseek', createOpenAICompatibleEngine({ ...baseOpts('deepseek'), name: 'DeepSeek' }));
   map.set('qwen', createOpenAICompatibleEngine({ ...baseOpts('qwen'), name: '通义千问' }));
+  map.set('tongji', createOpenAICompatibleEngine({ ...baseOpts('tongji'), name: '同济大学' }));
   map.set('openai', createOpenAICompatibleEngine({ ...baseOpts('openai'), name: 'OpenAI' }));
   map.set('gemini', createGeminiEngine(baseOpts('gemini')));
   map.set('claude', createClaudeEngine(baseOpts('claude')));
@@ -80,6 +83,9 @@ function buildEngines() {
  * 未配置密钥的引擎仍显示（configured=false），但 job 创建时会被拒绝。
  */
 export function listEngines() {
+  // current = 设置页里选中的翻译引擎；阅读器用它做下拉默认值，
+  // 否则前端写死 deepseek 会把「按引擎隔离」的译文显示错（旧缓存 vs 新引擎）。
+  const current = String(config.translate.engine || 'deepseek');
   return [...buildEngines().values()].map((e) => ({
     id: e.id,
     name: e.name,
@@ -90,6 +96,7 @@ export function listEngines() {
     maxItems: e.limits.maxItems,
     concurrency: e.concurrency,
     model: resolveModel(e.id),
+    current: e.id === current,
     desc: e.desc,
   }));
 }

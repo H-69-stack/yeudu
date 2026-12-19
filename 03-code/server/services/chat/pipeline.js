@@ -16,12 +16,15 @@ import { config } from '../../config.js';
 import { AppError } from '../../errors.js';
 import { createLogger } from '../../logger.js';
 import { assembleCitations } from './citations.js';
+import { maybeCompact } from './compaction.js';
 import { runToolLoop } from './loop.js';
 import { readAttachment, readAttachmentMeta } from './attachments.js';
-import { buildToolsPersona, lastTurns, parseCitations } from './prompts.js';
+import { buildToolsPersona, buildSummaryBlock, lastTurns, parseCitations } from './prompts.js';
 import { personaText } from './persona/lit-research.js';
 import { createRegistry } from './registry.js';
 import * as rt from './runtime.js';
+import { getSkill, listSkills, skillSection } from './skills.js';
+import { stripToolSyntax } from './tool-syntax.js';
 import {
   countToolCalls,
   insertAssistantMessage,
@@ -119,24 +122,58 @@ export function buildUserContent({ text, imageAttachments = [], maxBytes, maxPer
 }
 
 /**
- * 组装 tools 引擎的消息数组：system(persona) + 最近 N 轮原文 + 本轮问题（可选带选区/上传图）。
+ * 首行 `/skill-name` 的显式技能触发。
+ * 只认「整条消息以 /名字 开头」且名字符合技能名正则；`/名字 其余文字` 的其余文字保留给模型。
+ * @param {string} content
+ * @returns {{name:string, rest:string}|null}
+ */
+export function parseSlashSkill(content) {
+  const text = String(content || '').trim();
+  const m = /^\/([a-z0-9][a-z0-9-]{0,63})(?:\s+([\s\S]*))?$/.exec(text);
+  if (!m) return null;
+  return { name: m[1], rest: String(m[2] || '').trim() };
+}
+
+/**
+ * 组装 tools 引擎的消息数组：system(persona+技能目录+摘要) + 最近 N 轮原文 + 本轮问题（可选带选区/上传图）。
  * 与 legacy 的区别：历史用真实 role（user/assistant），不是压成一段文本。
  */
-export function buildToolMessages({ work, history, content, selection, assetId, userImageAttachments }) {
+export function buildToolMessages({
+  work,
+  history,
+  content,
+  selection,
+  assetId,
+  userImageAttachments,
+  summary = '',
+  summaryMaxChars,
+  skillCatalog = '',
+  compactionEnabled = false,
+}) {
   const names = registryNamesFromConfig();
-  const system = buildToolsPersona({
-    work,
-    sections: [
-      personaText({
-        canSeeImages: Boolean(names.includes('lit_page_image')),
-        canWrite: Boolean(names.includes('lit_update_note')),
-      }),
-    ],
-  });
+  // 摘要块必须挂在 system **末尾**（稳定前缀之后、历史之前），且不参与 legacy 引擎
+  const system = [
+    buildToolsPersona({
+      work,
+      sections: [
+        personaText({
+          canSeeImages: Boolean(names.includes('lit_page_image')),
+          canWrite: Boolean(names.includes('lit_update_note')),
+          skillCatalog,
+          compaction: compactionEnabled,
+        }),
+      ],
+    }),
+    buildSummaryBlock(summary, summaryMaxChars ?? config.chat.compaction?.maxSummaryChars ?? 1600),
+  ]
+    .filter(Boolean)
+    .join('\n\n');
   const messages = [{ role: 'system', content: system }];
   const turns = config.chat.historyTurns ?? 4;
   for (const m of lastTurns(history, turns)) {
-    const text = String(m.content || '');
+    // 历史里可能残留旧的工具调用标记（2026-11-10 事故的 msg 156/158）：清掉再入上下文，
+    // 否则模型会模仿自己上一轮的标记写法，整个会话越聊越偏。
+    const text = m.role === 'assistant' ? stripToolSyntax(String(m.content || '')) : String(m.content || '');
     if (!text.trim()) continue;
     messages.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: text });
   }
@@ -212,7 +249,7 @@ export async function postMessageTools(chatId, body, res) {
 
   const ctl = new AbortController();
   rt.registerTurn(chat.id, { messageId: userMsgId, ctl, engine: 'tools' });
-  const turnTimer = setTimeout(() => ctl.abort(), config.chat.timeoutMs || 90000);
+  const turnTimer = setTimeout(() => ctl.abort(), config.chat.maxTurnMs || config.chat.timeoutMs || 300000);
   const cleanup = () => {
     clearInterval(heartbeat);
     clearTimeout(turnTimer);
@@ -244,13 +281,58 @@ export async function postMessageTools(chatId, body, res) {
       sessionCounts: countToolCalls(chat.id),
       maxCallsPerName: config.chat.maxCallsPerSession || {},
     });
+
+    // ── 上下文压缩：在「构建 messages 之前」做，压缩失败不阻断本轮（compaction 内部已兜底） ──
+    const compactionEnabled = config.chat.compaction?.enabled !== false;
+    let compaction = null;
+    let summary = String(chat.summary || '');
+    if (compactionEnabled) {
+      try {
+        compaction = await maybeCompact({
+          chatId: chat.id,
+          provider: chat.provider,
+          model: chat.model,
+          signal: ctl.signal,
+        });
+        if (compaction && compaction.summary != null) summary = String(compaction.summary);
+      } catch (e) {
+        log.warn('chat.compact_error', { chatId: chat.id, message: e.message });
+      }
+    }
+    if (compaction?.compacted) {
+      log.info('chat.compact_applied', { chatId: chat.id, chars: compaction.chars, upto: compaction.upto });
+    }
+
+    // ── 技能：catalog 注入 system；首行 `/技能名` 显式触发时把正文追加到本轮 user 消息 ──
+    const skills = config.chat.skill?.enabled === false ? [] : listSkills();
+    const skillCatalog = skillSection(skills);
+    let skillHit = null;
+    let modelContent = content;
+    if (config.chat.skill?.enabled !== false) {
+      const slash = parseSlashSkill(content);
+      if (slash) {
+        const sk = getSkill(slash.name);
+        if (sk) {
+          skillHit = { name: sk.name, description: sk.description, chars: sk.content.length };
+          const base = slash.rest || '请按下面的技能说明完成本次任务。';
+          modelContent = `${base}\n\n<skill_content name="${sk.name}">\n${sk.content}\n</skill_content>`;
+        } else {
+          log.warn('chat.skill_not_found', { chatId: chat.id, name: slash.name });
+        }
+      }
+    }
+
     const { messages } = buildToolMessages({
       work,
       history,
-      content,
+      content: modelContent,
       selection,
       assetId: asset ? asset.id : null,
       userImageAttachments,
+      summary,
+      summaryMaxChars: config.chat.compaction?.maxSummaryChars ?? 1600,
+      skillCatalog,
+      compactionEnabled,
     });
 
     send('meta', {
@@ -261,9 +343,35 @@ export async function postMessageTools(chatId, body, res) {
         (n, m) => n + (typeof m.content === 'string' ? m.content.length : m.content.reduce((s, p) => s + (p.text ? p.text.length : 0), 0)),
         0,
       ),
+      summaryChars: summary.length,
+      skillCount: skills.length,
+      compacted: Boolean(compaction?.compacted),
+      ...(compaction && (compaction.compacted || compaction.error)
+        ? {
+          compaction: {
+            compacted: Boolean(compaction.compacted),
+            chars: compaction.chars || 0,
+            upto: compaction.upto || 0,
+            fallback: Boolean(compaction.fallback),
+            errorCode: compaction.errorCode || null,
+          },
+        }
+        : {}),
       citationsPreview: 0,
       retrievalMiss: false,
     });
+
+    // 压缩事件只在「真的压了 / 压失败」时发，避免每轮都刷一条 below_threshold 噪音
+    if (compaction && (compaction.compacted || compaction.error)) {
+      send('compaction', {
+        compacted: Boolean(compaction.compacted),
+        chars: compaction.chars || 0,
+        upto: compaction.upto || 0,
+        model: compaction.model || chat.model,
+        ...(compaction.error ? { error: compaction.error } : {}),
+      });
+    }
+    if (skillHit) send('skill', skillHit);
 
     const result = await runToolLoop({
       provider: chat.provider,
@@ -274,7 +382,21 @@ export async function postMessageTools(chatId, body, res) {
       maxTokens: config.chat.maxTokens,
       temperature: config.chat.temperature,
       timeoutMs: config.chat.timeoutMs,
-      toolCtx: { assetId: asset ? asset.id : null, workNo: work ? work.no : null, selection },
+      maxContinuations: config.chat.maxContinuations,
+      toolCtx: {
+        assetId: asset ? asset.id : null,
+        workNo: work ? work.no : null,
+        work,
+        asset,
+        chatId: chat.id,
+        provider: chat.provider,
+        model: chat.model,
+        selection,
+        summary,
+        signal: ctl.signal,
+        // 工具（todo_write/subagent/workflow）通过 ctx.emit 直接推 SSE 事件
+        emit: (event, payload) => send(event, payload),
+      },
       onDelta: (d) => {
         assistantText += d;
         send('delta', { text: d });
@@ -290,6 +412,8 @@ export async function postMessageTools(chatId, body, res) {
           chars: info.chars,
           error: info.error,
           errorCode: info.errorCode || null,
+          // 结构化展示数据（todo 清单 / skill 元信息 / subagent 结果 / workflow 轨迹）
+          details: info.details || null,
         });
         // 图片走引用：前端按 attachmentId 回源，不把 base64 塞进 SSE。
         // 富集统一形状（source/kind/toolName/pageNo），向后兼容 appendImage（只读安全子集）
@@ -315,7 +439,26 @@ export async function postMessageTools(chatId, body, res) {
       },
     });
 
-    assistantText = result.text || assistantText;
+    // 双保险：循环里已解析/拦截过，这里再清一次，绝不让工具调用标记落库或进 UI
+    assistantText = stripToolSyntax(result.text || assistantText);
+    if (!assistantText) {
+      assistantText = '（本轮模型没有生成可读正文：它输出了工具调用标记，已被拦截。请重试，或回复「继续」让我接着读。）';
+      send('delta', { text: assistantText });
+      log.warn('chat.empty_answer', { chatId: chat.id, rounds: result.rounds });
+    }
+    // 输出被 max_tokens 截断：明确告诉用户「是被截断，不是写完了」
+    // （loop 会先自动续写 maxContinuations 段；仍被截断才走到这里）
+    const hitLengthLimit = result.finishReason === 'length' || result.truncated === true;
+    if (hitLengthLimit) {
+      const note = '\n\n> ⚠️ 本条回复达到单轮输出上限，写到一半被截断。回复「继续」，我接着写。';
+      assistantText += note;
+      send('delta', { text: note });
+      log.warn('chat.truncated', {
+        chatId: chat.id,
+        rounds: result.rounds,
+        completionTokens: result.usage ? result.usage.completionTokens : null,
+      });
+    }
     const citations = assembleCitations(asset ? asset.id : null, parseCitations(assistantText));
     if (citations.length) send('citation', { citations });
 
@@ -325,13 +468,18 @@ export async function postMessageTools(chatId, body, res) {
       contextMeta: {
         engine: 'tools',
         rounds: result.rounds,
+        continuations: result.continuations,
         tools: toolLog.map((t) => ({ name: t.name, ok: t.ok, ms: t.ms, chars: t.chars })),
         chars: { totalOutput: assistantText.length },
+        summaryChars: summary.length,
+        skillCount: skills.length,
+        compacted: Boolean(compaction?.compacted),
       },
       usage: result.usage,
       latencyMs: result.latencyMs,
       toolCalls: toolLog,
       attachments,
+      truncated: hitLengthLimit,
     });
 
     send('done', {
@@ -344,7 +492,7 @@ export async function postMessageTools(chatId, body, res) {
       toolCalls: toolLog.length,
       images: attachments.length,
       retrievalMiss: false,
-      truncated: false,
+      truncated: hitLengthLimit,
     });
     cleanup();
     res.end();
@@ -359,7 +507,7 @@ export async function postMessageTools(chatId, body, res) {
     const truncated = clientClosed || code === 'E_CANCELED';
     const citations = assembleCitations(asset ? asset.id : null, parseCitations(assistantText));
     insertAssistantMessage(chat, {
-      content: assistantText,
+      content: stripToolSyntax(assistantText),
       citations,
       contextMeta: { engine: 'tools', partial: true },
       errorCode: truncated ? 'E_CANCELED' : code,

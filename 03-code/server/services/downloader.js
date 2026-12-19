@@ -19,6 +19,7 @@ import { AppError, toAppError } from '../errors.js';
 import { createLogger } from '../logger.js';
 import { assertUrlSafe } from '../middleware/security.js';
 import { resolveSources, hasNoAutoSource, buildDoiJumpUrl } from './resolvers/index.js';
+import { classifyLink } from './resolvers/link.js';
 import { assertInScope, buildRelPath, commitAtomic, tmpDir } from './storage.js';
 import { hasPdfMagic, assertPdfFile } from './pdf/meta.js';
 
@@ -35,6 +36,8 @@ const progress = new Map();
 let activeCount = 0;
 /** 每个 host 的上次请求时间（arXiv 要求请求间隔 ≥3s，§23.2） */
 const lastRequestAt = new Map();
+/** 被上游限流/拒绝过的 host → 冷却截止时间（避免把站点惹毛，也避免连累其它任务） */
+const hostCooldownUntil = new Map();
 let booted = false;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -137,6 +140,31 @@ export function createDownload(no, opts = {}) {
     return { code: 202, body: { jobId, status: 'needs_manual', reason: 'E_NO_SOURCE' } };
   }
 
+  // ③b 只有出版商页面（IEEE / ScienceDirect …）→ 不抓、不排队，直接指引浏览器下载。
+  // 这些页面的典型提示就是「不能在阅读器内查看，请直接下载 PDF」，服务端去抓只会拿到 HTML。
+  if (source === 'auto' && !workView.arxivId && workView.link) {
+    const linkKind = classifyLink(workView.link);
+    if (linkKind.kind === 'publisher' || linkKind.kind === 'doi') {
+      const jobId = run(
+        `INSERT INTO download_jobs(work_id, status, source, url, attempts, error_code, error_message, force, created_at, finished_at)
+         VALUES(?,?,?,?,0,?,?,?,?,?)`,
+        [
+          work.id,
+          'needs_manual',
+          'manual',
+          workView.link,
+          'E_PUBLISHER_ONLY',
+          `只有出版商页面（${linkKind.host || 'doi.org'}）：点「网页」在浏览器里下载 PDF，落盘后会自动入库。`,
+          force ? 1 : 0,
+          now,
+          now,
+        ],
+      ).lastInsertRowid;
+      log.info('download.needs_manual', { jobId, no, reason: 'publisher_only', host: linkKind.host });
+      return { code: 202, body: { jobId, status: 'needs_manual', reason: 'E_PUBLISHER_ONLY' } };
+    }
+  }
+
   const jobId = run(
     `INSERT INTO download_jobs(work_id, status, source, attempts, force, created_at) VALUES(?,?,?,0,?,?)`,
     [work.id, 'queued', source === 'auto' ? null : source, force ? 1 : 0, now],
@@ -208,19 +236,24 @@ async function processJob(jobId) {
   }
 
   if (!candidates.length) {
+    const linkKind = workView.link ? classifyLink(workView.link) : { kind: 'other', host: '' };
+    const publisherOnly = linkKind.kind === 'publisher' || linkKind.kind === 'doi';
     markStatus(jobId, 'needs_manual', {
       source: 'manual',
       url: buildDoiJumpUrl(workView),
-      error_code: 'E_NO_SOURCE',
-      error_message: '该条目没有可直连的开放 PDF（无 arXiv 编号 / 无可用链接）',
+      error_code: publisherOnly ? 'E_PUBLISHER_ONLY' : 'E_NO_SOURCE',
+      error_message: publisherOnly
+        ? `只有出版商页面（${linkKind.host || 'doi.org'}）：点「网页」在浏览器里下载 PDF，落盘后会自动入库。`
+        : '该条目没有可直连的开放 PDF（无 arXiv 编号 / 无可用链接）',
       finished_at: Date.now(),
     });
-    log.info('download.needs_manual', { jobId, no: work.no });
+    log.info('download.needs_manual', { jobId, no: work.no, publisherOnly });
     controllers.delete(jobId);
     return;
   }
 
   const errors = [];
+  let blockedBy = null;
   for (const cand of candidates) {
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       if (isCanceled(jobId) || ctl.signal.aborted) {
@@ -267,23 +300,56 @@ async function processJob(jobId) {
           controllers.delete(jobId);
           return;
         }
+        // 429 / 401 / 403 / 451：上游明确在拦我们，再试只会加重封锁 —— 立刻停手，不留重试
+        if (isHostBlockedError(err)) {
+          blockedBy = { url: cand.url, source: cand.source, err };
+          break;
+        }
         if (isPermanent(err.code)) break; // 该源结论明确，换下一个源
         await sleep(700);
       }
     }
+    if (blockedBy) break;
+  }
+
+  if (blockedBy) {
+    controllers.delete(jobId);
+    const host = (() => {
+      try {
+        return new URL(blockedBy.url).hostname;
+      } catch {
+        return blockedBy.source;
+      }
+    })();
+    const mins = Math.max(1, Math.round((config.download.blockCooldownMs || 0) / 60000));
+    markStatus(jobId, 'needs_manual', {
+      source: blockedBy.source,
+      url: buildDoiJumpUrl(workView),
+      error_code: blockedBy.err.code === 'E_RATE_LIMITED' ? 'E_RATE_LIMITED' : 'E_UPSTREAM',
+      error_message: `${host} 明确限流（${blockedBy.err.message}）。已停止自动重试，约 ${mins} 分钟内不再自动访问该站；可在设置页「站点冷却」里手动解除，或直接用浏览器打开原文下载。`,
+      next_retry_at: null,
+      finished_at: Date.now(),
+    });
+    log.warn('download.blocked', { jobId, no: work.no, host, code: blockedBy.err.code, cooldownMin: mins });
+    return;
   }
 
   controllers.delete(jobId);
   const summary = errors.slice(-3).map((e) => `${e.source}: ${e.code} ${e.message}`).join(' | ');
-  const reachableButNotPdf = errors.length > 0 && errors.every((e) => e.code === 'E_NOT_PDF' || e.code === 'E_UPSTREAM');
+  const reachableButNotPdf =
+    errors.length > 0 &&
+    errors.every((e) => ['E_NOT_PDF', 'E_UPSTREAM', 'E_INTERSTITIAL'].includes(e.code));
   if (reachableButNotPdf) {
-    // 有源但拿不到 PDF（典型：link 指向出版商落地页）→ 人工路径
+    const interstitial = errors.some((e) => e.code === 'E_INTERSTITIAL');
+    // 有源但拿不到 PDF（典型：link 指向出版商落地页，或站点弹了验证/同意页）→ 人工路径
     markStatus(jobId, 'needs_manual', {
-      error_code: errors.some((e) => e.code === 'E_NOT_PDF') ? 'E_NOT_PDF' : 'E_UPSTREAM',
-      error_message: `自动源都没有返回可用 PDF。${summary}`,
+      error_code: interstitial ? 'E_INTERSTITIAL' : errors.some((e) => e.code === 'E_NOT_PDF') ? 'E_NOT_PDF' : 'E_UPSTREAM',
+      error_message: interstitial
+        ? `站点返回的是网页/提示页，不是 PDF（这是站点自己的验证或预览限制，不代表封禁）。点「网页」在浏览器里下载，落盘后会自动入库。${summary}`
+        : `自动源都没有返回可用 PDF。${summary}`,
       finished_at: Date.now(),
     });
-    log.info('download.needs_manual', { jobId, no: work.no, reason: 'not_pdf' });
+    log.info('download.needs_manual', { jobId, no: work.no, reason: interstitial ? 'interstitial' : 'not_pdf' });
     return;
   }
 
@@ -301,7 +367,9 @@ async function processJob(jobId) {
 }
 
 function isPermanent(code) {
-  return ['E_NOT_PDF', 'E_TOO_LARGE', 'E_SSRF_BLOCKED', 'E_NO_SOURCE', 'E_UPSTREAM', 'E_PATH_OUT_OF_SCOPE'].includes(code);
+  return ['E_NOT_PDF', 'E_INTERSTITIAL', 'E_TOO_LARGE', 'E_SSRF_BLOCKED', 'E_NO_SOURCE', 'E_UPSTREAM', 'E_PATH_OUT_OF_SCOPE'].includes(
+    code,
+  );
 }
 
 function scheduleRetry(jobId, attemptCount, lastError) {
@@ -355,15 +423,29 @@ export async function fetchPdf(url, opts) {
         current = new URL(loc, current).toString();
         continue;
       }
-      if (res.status === 429) {
-        throw new AppError('E_RATE_LIMITED', '上游限流（HTTP 429）', { url: current, httpStatus: 429 });
-      }
       if (res.status >= 400) {
-        throw new AppError('E_UPSTREAM', `上游返回 HTTP ${res.status}`, {
-          url: current,
-          httpStatus: res.status,
-          contentType: res.headers.get('content-type') || '',
-        });
+        const contentType = res.headers.get('content-type') || '';
+        const retryAfter = res.headers.get('retry-after') || '';
+        const hint = await peekBodyHint(res);
+        const verdict = classifyBlockedResponse({ status: res.status, contentType, hint, retryAfter });
+        if (verdict.cooldown) noteHostBlocked(current, res.status);
+        if (verdict.code === 'E_INTERSTITIAL') {
+          // 典型：Cloudflare「Just a moment」、出版商「请在浏览器打开」、cookie 同意页。
+          // 站点并没有封我们，只是这次没直接给 PDF —— 不记冷却，交给浏览器下载路径。
+          throw new AppError('E_INTERSTITIAL', `站点返回的是提示页/验证页（HTTP ${res.status}），不是 PDF`, {
+            url: current,
+            httpStatus: res.status,
+            contentType,
+            hint: hint.slice(0, 160),
+          });
+        }
+        throw new AppError(
+          verdict.code === 'E_RATE_LIMITED' ? 'E_RATE_LIMITED' : 'E_UPSTREAM',
+          verdict.code === 'E_RATE_LIMITED'
+            ? `上游限流（HTTP ${res.status}）`
+            : `上游返回 HTTP ${res.status}`,
+          { url: current, httpStatus: res.status, contentType },
+        );
       }
       if (res.status !== 200 && res.status !== 206) {
         throw new AppError('E_UPSTREAM', `未预期的 HTTP ${res.status}`, { url: current, httpStatus: res.status });
@@ -417,14 +499,118 @@ async function fetchWithTimeout(url, timeoutMs, outerSignal) {
 }
 
 async function throttleHost(hostname) {
-  const gap = config.download.requestIntervalMs || 0;
+  const until = hostCooldownUntil.get(hostname) || 0;
+  if (until > Date.now()) {
+    const mins = Math.ceil((until - Date.now()) / 60000);
+    throw new AppError('E_RATE_LIMITED', `该站点近期限流/拒绝过我们，冷却中（约 ${mins} 分钟后再试）`, {
+      host: hostname,
+      cooldownUntil: until,
+    });
+  }
+  const arxiv = /arxiv\.org$/i.test(hostname);
+  // arXiv 有自己的礼貌间隔（≥3s）；其它出版商站点也至少隔 hostIntervalMs，
+  // 避免批量补 PDF 时在同一个站点上「连点」触发反爬/下载额度。
+  const gap = arxiv ? config.download.requestIntervalMs || 0 : config.download.hostIntervalMs || 0;
   if (!gap) return;
-  const key = /arxiv\.org$/i.test(hostname) ? 'arxiv' : hostname;
-  if (key !== 'arxiv') return; // 只对 arXiv 做礼貌间隔（§23.2）
+  const key = arxiv ? 'arxiv' : hostname;
   const last = lastRequestAt.get(key) || 0;
   const wait = last + gap - Date.now();
   if (wait > 0) await sleep(wait);
   lastRequestAt.set(key, Date.now());
+}
+
+/** 上游明确说「别来了」（429/401/403/451）→ 给该 host 记一段冷却，后续任务直接跳过 */
+function noteHostBlocked(url, httpStatus) {
+  try {
+    const host = new URL(url).hostname;
+    const ms = config.download.blockCooldownMs || 30 * 60 * 1000;
+    const until = Date.now() + ms;
+    if (until > (hostCooldownUntil.get(host) || 0)) hostCooldownUntil.set(host, until);
+    log.warn('download.host_cooldown', { host, httpStatus, cooldownMs: ms });
+  } catch {
+    /* url 解析失败就算了：冷却只是优化，不影响正确性 */
+  }
+}
+
+function isHostBlockedError(err) {
+  // 只有 E_RATE_LIMITED（429 / 明确的额度文案 / Retry-After）才停手并冷却整站。
+  // 401/403/451 多数是提示页或验证页（见 classifyBlockedResponse），按 E_INTERSTITIAL 走浏览器下载。
+  return Boolean(err && err.code === 'E_RATE_LIMITED');
+}
+
+// 只有「明确限流」才值得给站点记冷却；HTML 提示页/验证页/预览提示只是这次没给 PDF。
+const RATE_LIMIT_HINT_RE =
+  /(rate limit|too many requests|请求(过于|太)频繁|访问(过于|太)频繁|下载(次数|额度|上限)|download (limit|quota)|exceeded .*download|unusual traffic|retry[- ]after)/i;
+
+/** 页面文案是否在说「你请求太多了」（纯函数，便于测试） */
+export function looksLikeRateLimitHint(text) {
+  return RATE_LIMIT_HINT_RE.test(String(text || ''));
+}
+
+/**
+ * 上游返回 4xx 时的判定（纯函数）：
+ * - 明确限流（429 / 带 Retry-After / 文案提到次数、额度）→ 冷却该站，E_RATE_LIMITED
+ * - 只是 HTML 提示页（Cloudflare「Just a moment」、出版商预览限制、cookie 同意页）→ E_INTERSTITIAL，不冷却
+ * - 其它 HTTP 错误 → E_UPSTREAM
+ * 把「跳了个页面」和「真的被封」分开，避免因为一个提示页把整站晾 30 分钟。
+ */
+export function classifyBlockedResponse({ status, contentType = '', hint = '', retryAfter = '' } = {}) {
+  const s = Number(status);
+  const isHtml = /text\/html|application\/xhtml/i.test(contentType) || /<\s*(html|!doctype)/i.test(hint);
+  if (s === 429 || (retryAfter && s >= 400) || looksLikeRateLimitHint(hint)) {
+    return { code: 'E_RATE_LIMITED', cooldown: true, html: isHtml, reason: 'rate-limit' };
+  }
+  // 5xx 是服务端故障，不因 content-type 是 HTML 就当成提示页
+  if ([401, 403, 451].includes(s) || (isHtml && s < 500)) {
+    return { code: 'E_INTERSTITIAL', cooldown: false, html: isHtml, reason: 'interstitial' };
+  }
+  return { code: 'E_UPSTREAM', cooldown: false, html: false, reason: 'http-error' };
+}
+
+/** 只读响应体的第一块，用来判断这到底是「限流页」还是「验证/提示页」 */
+async function peekBodyHint(res, max = 4096) {
+  const ct = res.headers.get('content-type') || '';
+  if (!/text\/html|text\/plain|application\/xhtml/i.test(ct)) return '';
+  try {
+    const reader = res.body && typeof res.body.getReader === 'function' ? res.body.getReader() : null;
+    if (!reader) return '';
+    const { value } = await reader.read();
+    try {
+      await reader.cancel();
+    } catch {
+      /* 已消费也没关系：后面本来就要抛错 */
+    }
+    return Buffer.from(value || []).subarray(0, max).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+/** 当前还在冷却中的站点（给设置页展示） */
+export function hostCooldownSnapshot() {
+  const now = Date.now();
+  const items = [];
+  for (const [host, until] of hostCooldownUntil) {
+    if (until > now) items.push({ host, until, minutesLeft: Math.ceil((until - now) / 60000) });
+  }
+  return items.sort((a, b) => a.until - b.until);
+}
+
+/** 清掉某站（或全部）的冷却：用户确认站点其实没封时用 */
+export function clearHostCooldowns(host) {
+  if (!host) {
+    const n = hostCooldownUntil.size;
+    hostCooldownUntil.clear();
+    return n;
+  }
+  let n = 0;
+  for (const h of [...hostCooldownUntil.keys()]) {
+    if (h === host || h.endsWith(`.${host}`)) {
+      hostCooldownUntil.delete(h);
+      n += 1;
+    }
+  }
+  return n;
 }
 
 async function drainPdf(res, ctx) {
@@ -451,10 +637,19 @@ async function drainPdf(res, ctx) {
       if (head.length < 5) {
         head = Buffer.concat([head, chunk]).subarray(0, 5);
         if (head.length >= 5 && !hasPdfMagic(head)) {
-          throw new AppError('E_NOT_PDF', `目标返回的不是 PDF（前 5 字节：${JSON.stringify(head.toString('latin1'))}）`, {
+          const isHtml = /text\/html|application\/xhtml/i.test(contentType);
+          const firstBytes = head.toString('latin1');
+          if (isHtml || /^\s*<(!doctype|html)/i.test(firstBytes)) {
+            throw new AppError(
+              'E_INTERSTITIAL',
+              '站点返回的是网页而不是 PDF（常见于验证页、预览限制或同意页）。点「网页」在浏览器里下载，落盘后会自动入库。',
+              { url, contentType, firstBytes },
+            );
+          }
+          throw new AppError('E_NOT_PDF', `目标返回的不是 PDF（前 5 字节：${JSON.stringify(firstBytes)}）`, {
             url,
             contentType,
-            firstBytes: head.toString('latin1'),
+            firstBytes,
           });
         }
       }
@@ -514,6 +709,13 @@ function flushProgress(jobId, bytesDone, bytesTotal) {
 export function commitAsset({ workId, relPath, result, source, sourceUrl = null }) {
   const now = Date.now();
   return tx(() => {
+    // 文件已经进库：这条记录上残留的失败任务不应再盖住事实（UI 会显示「失败」而实际已下载）。
+    // 只清终态失败，不动正在跑的任务（它们由调度器自己收尾）。
+    run(
+      `UPDATE download_jobs SET status='done', error_code=NULL, error_message=NULL, finished_at=?
+        WHERE work_id = ? AND status IN ('failed','needs_manual')`,
+      [now, workId],
+    );
     const existing = get("SELECT * FROM assets WHERE work_id = ? AND kind='pdf'", [workId]);
     if (existing) {
       const shaChanged = Boolean(existing.file_sha256) && existing.file_sha256 !== result.sha256;
@@ -638,14 +840,6 @@ export async function cancelJob(id) {
             finished_at=? WHERE id = ?`,
     [Date.now(), Number(id)],
   );
-  // 清理 .part 残片（同盘 .tmp 下所有该进程的残片都是可丢弃的）
-  try {
-    const dir = tmpDir();
-    const files = await fsp.readdir(dir);
-    await Promise.all(files.filter((f) => f.endsWith('.part')).map((f) => fsp.rm(path.join(dir, f), { force: true })));
-  } catch {
-    /* 清理失败不影响状态机 */
-  }
   progress.delete(Number(id));
   return { canceled: true };
 }

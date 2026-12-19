@@ -17,17 +17,28 @@ import { absFromRel } from './storage.js';
 import { buildPagesFromRaw } from './pdf/buildPages.js';
 import { buildVocabulary, restoreSpacesInItems } from './pdf/spaceFix.js';
 import { FIGURE_VERSION, attachCaptionAnchors, attachLabelClusters, markFigureSegments, growBoxesOverLabels, boxUncoveredLabels, collectInkBoxes, detectPageFigures } from './pdf/figures.js';
-import { indexSegments, deleteIndexForAsset, deleteTranslationIndexForAsset } from './fts.js';
-import { buildCacheKey } from './translate/cacheKey.js';
+import { indexSegments, deleteIndexForAsset, deleteTranslationIndexForAsset, indexTranslation } from './fts.js';
+import { buildCacheKey, normalizeForHash } from './translate/cacheKey.js';
+import { NEVER_TRANSLATE_ROLES } from './translate/quality.js';
 
 const log = createLogger('extractor');
+
+/** 永不送翻的角色（译文一栏必须回落到原文，否则参考文献会被翻成不可再引用的中文） */
+const NEVER_ROLES = new Set(NEVER_TRANSLATE_ROLES);
 
 /**
  * 抽取算法版本：S1–S7 任何语义变化都要 +1（与 pdfjs 版本共同决定段落是否可比）。
  * v5：图注独立成 caption、子段 bbox 按字符数比例切分（不再复用块级包围盒）、
  *     每页写 `page_figures`、payload 带每页真实宽高。
+ * v16：版面三处纠错 —— ①detectColumns 不再「首个 cap 通过即用」，改为取缝最窄的候选
+ *     （修 p38/p39 栏缝 312→299.5，参考文献悬挂缩进不再被当成通栏行致左右栏逐行串段）
+ *     ②文档先验改稳健多数派 + 允许用文档栏缝复核偏离页
+ *     ③运行页眉不再被 joinContinuations 并进正文首段；dropRepeatedMarginalia 归一化页码后
+ *     重复刊头能真正被清掉
+ *     ④References 章节级传播（标题之后整节标 role=reference，不再送翻）
+ *     ——重抽时旧译文会按原文「搬家」到新版本键下（carryTranslationsToVersion），文本没变的段不重译。
  */
-export const EXTRACTOR_VERSION = 15;
+export const EXTRACTOR_VERSION = 16;
 export const PDFJS_VERSION = '6.4.299';
 
 let pdfjsModule = null;
@@ -172,6 +183,87 @@ export function restoreSpacesInPages(pages, sink) {
  * @param {{force?:boolean}} [opts]
  * @returns {Promise<Object>} 抽取摘要（含逐页栏判定 evidence，便于自测与排障）。
  */
+/**
+ * 重抽时把旧版译文「搬家」到新版本键下。
+ *
+ * 背景：cache_key 里含 `extract_version`（§19 第 6 条：重抽后旧译文不得冒充有效），
+ * 于是 EXTRACTOR_VERSION 一动，整篇缓存全 miss；可重抽后**文本一字未变**的段落占绝大多数，
+ * 真正变的只是切分/角色/bbox。这里按「同页 + 规范化原文相同」把旧译文转到新键：
+ * 文本真变了的段（原先跨栏串行、现在修好了）对不上 → 老老实实重新翻译。
+ *
+ * 必须在 `DELETE FROM segments` 之后调用：`inserted` 里是新段 id，译文索引 rowid = segments.id。
+ *
+ * @param {number} assetId
+ * @param {number} nextVersion
+ * @param {Array<{id:number,pageNo:number,ord:number,role:string|null,text:string}>} inserted
+ * @returns {{carried:number, indexed:number, dropped:number}}
+ */
+function carryTranslationsToVersion(assetId, nextVersion, inserted) {
+  const oldRows = all(
+    `SELECT cache_key, page_no, src_text, dst_text, engine, model, src_lang, tgt_lang, prompt_fp,
+            created_at, last_hit_at, hits
+       FROM translations WHERE asset_id = ? AND extract_version <> ?`,
+    [Number(assetId), Number(nextVersion)],
+  );
+  if (!oldRows.length) return { carried: 0, indexed: 0, dropped: 0 };
+  // 新段落按「页 + 规范化原文」建索引：重抽后 ord 会漂移，文本才是不变量。
+  const byText = new Map();
+  for (const s of inserted) {
+    const k = `${s.pageNo}|${normalizeForHash(s.text)}`;
+    if (!byText.has(k)) byText.set(k, s);
+  }
+  let carried = 0;
+  let indexed = 0;
+  let dropped = 0;
+  for (const r of oldRows) {
+    const hit = byText.get(`${r.page_no}|${normalizeForHash(r.src_text)}`);
+    if (!hit) {
+      dropped += 1; // 该段文本已变（或整段消失）→ 需要重新翻译
+      continue;
+    }
+    const key = buildCacheKey({
+      engine: r.engine,
+      model: r.model,
+      tgtLang: r.tgt_lang,
+      promptFp: r.prompt_fp,
+      extractVersion: nextVersion,
+      text: r.src_text,
+    });
+    run(
+      `INSERT INTO translations(cache_key, asset_id, segment_id, page_no, ord, src_text, dst_text, engine, model,
+                                src_lang, tgt_lang, prompt_fp, extract_version, created_at, last_hit_at, hits)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(cache_key) DO UPDATE SET segment_id = excluded.segment_id, page_no = excluded.page_no,
+                                            ord = excluded.ord`,
+      [
+        key,
+        Number(assetId),
+        hit.id,
+        hit.pageNo,
+        hit.ord,
+        r.src_text,
+        r.dst_text,
+        r.engine,
+        r.model,
+        r.src_lang,
+        r.tgt_lang,
+        r.prompt_fp,
+        nextVersion,
+        r.created_at,
+        r.last_hit_at,
+        r.hits,
+      ],
+    );
+    carried += 1;
+    // 永不送翻的角色（参考文献等）不建译文索引：它们本来就不该有译文
+    if (hit.role == null || !NEVER_ROLES.has(String(hit.role))) {
+      indexTranslation(hit.id, { engine: r.engine, tgtLang: r.tgt_lang, text: r.dst_text });
+      indexed += 1;
+    }
+  }
+  return { carried, indexed, dropped };
+}
+
 export async function extractAsset(assetId, opts = {}) {
   const asset = get('SELECT * FROM assets WHERE id = ?', [Number(assetId)]);
   if (!asset) throw new AppError('E_NOT_FOUND', `资产不存在：${assetId}`, { assetId });
@@ -323,9 +415,21 @@ export async function extractAsset(assetId, opts = {}) {
             nextVersion,
           ],
         );
-        inserted.push({ id: res.lastInsertRowid, text: p.text, isMath: p.isMath, isLabel: p.isLabel });
+        inserted.push({
+          id: res.lastInsertRowid,
+          pageNo: page.pageNo,
+          ord,
+          role: p.role ?? null,
+          text: p.text,
+          isMath: p.isMath,
+          isLabel: p.isLabel,
+        });
       });
     }
+    // 译文搬家：版本位一动（cache_key 含 extract_version）整篇都会 miss，但重抽后**文本没变**的段
+    // 占绝大多数。按「同页 + 规范化原文相同」把旧译文转移到新键，只有真变了的段才重新翻译。
+    const carried = carryTranslationsToVersion(asset.id, nextVersion, inserted);
+    if (carried.carried || carried.dropped) log.info('extract.translations_carried', { assetId: asset.id, ...carried });
     // FTS 只索引可翻译/可检索的段（公式与图内标注不进索引，§7 DDL 注释）
     indexSegments(
       asset.id,
@@ -458,8 +562,11 @@ export function getSegments(assetId, { page, from, to, translation = null } = {}
   const byPage = new Map();
   for (const r of rows) {
     if (!byPage.has(r.page_no)) byPage.set(r.page_no, []);
+    // 永不送翻的角色直接不挂译文：库里可能存在历史脏译文（v15 及以前把参考文献也翻了），
+    // 但「参考文献翻成中文」是不可接受的（引文就废了），所以这里一律返回 dst=null。
+    const roleBlocked = r.role != null && NEVER_ROLES.has(String(r.role));
     let tr = null;
-    if (translation) {
+    if (translation && !roleBlocked) {
       const key = buildCacheKey({
         engine: translation.engine,
         model: translation.model,

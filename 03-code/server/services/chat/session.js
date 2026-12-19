@@ -10,8 +10,12 @@ import { AppError } from '../../errors.js';
 import { createLogger } from '../../logger.js';
 import { hasKey } from '../llm/client.js';
 import { mockEnabled, resolveModel } from '../translate/engines/registry.js';
+import { indexMessage, deleteChatMessageIndex } from './message-index.js';
 
 const log = createLogger('chat');
+
+/** tool_calls[].details 的单条 JSON 上限（DB 体积闸；超了只留 kind/truncated + 摘要） */
+export const MAX_TOOL_DETAIL_CHARS = 16000;
 
 // ── 会话 CRUD ────────────────────────────────────────────────────────────────
 
@@ -20,7 +24,9 @@ export function createChat({ workNo, provider, model, title } = {}) {
   if (!work) throw new AppError('E_NOT_FOUND', `条目不存在：${workNo}`, { no: workNo });
   const asset = get("SELECT * FROM assets WHERE work_id = ? AND kind = 'pdf'", [work.id]);
   const providerId = String(provider || config.chat.provider || 'deepseek');
-  const modelId = String(model || resolveModel(providerId) || config.chat.model || 'deepseek-chat');
+  // 显式 model > 当前 chat 配置（仅当 provider 匹配）> 该引擎的默认模型
+  const chatDefault = config.chat.provider === providerId ? config.chat.model : '';
+  const modelId = String(model || chatDefault || resolveModel(providerId) || config.chat.model || 'deepseek-chat');
   // provider/model 在创建时固定：中途换模型 = 前缀全失效（§9.3.4）
   if (!mockEnabled() && !hasKey(providerId)) {
     throw new AppError('E_LLM_KEY_MISSING', `provider「${providerId}」未配置 apiKey`, { provider: providerId });
@@ -111,19 +117,52 @@ export function setFeedback(messageId, score) {
 
 export function deleteChat(chatId) {
   const { chat } = loadChat(chatId);
+  // 必须在删 messages 之前清索引：messages_fts 的 rowid 子查询依赖 messages 行还在
+  deleteChatMessageIndex(chat.id);
   run('DELETE FROM chats WHERE id = ?', [chat.id]);
   return { ok: true };
+}
+
+/**
+ * 裁剪 tool_calls[].details：单条序列化后超过 16KB 就只留 `{kind, truncated:true, chars, summary}`。
+ * 不抛（details 是展示用派生数据；坏形状原样交给 JSON.stringify）。
+ */
+export function compactToolCalls(list) {
+  if (!Array.isArray(list)) return [];
+  return list.map((c) => {
+    if (!c || typeof c !== 'object' || !Object.prototype.hasOwnProperty.call(c, 'details')) return c;
+    const details = c.details;
+    if (details == null) return { ...c, details: null };
+    let json;
+    try {
+      json = JSON.stringify(details);
+    } catch {
+      return { ...c, details: { kind: typeof details.kind === 'string' ? details.kind : 'unknown', truncated: true } };
+    }
+    if (typeof json !== 'string' || json.length <= MAX_TOOL_DETAIL_CHARS) return c;
+    return {
+      ...c,
+      details: {
+        kind: typeof details.kind === 'string' ? details.kind : 'unknown',
+        truncated: true,
+        chars: json.length,
+        summary: json.slice(0, 240),
+      },
+    };
+  });
 }
 
 // ── 消息写入（两个引擎共用） ────────────────────────────────────────────────
 
 /** 先落用户消息：即使后续失败也能看到自己问了什么（可带上传的附件引用） */
 export function insertUserMessage(chat, content, attachments = []) {
-  return run(
+  const id = run(
     `INSERT INTO messages(chat_id, role, content, citations, context_meta, provider, model, attachments, created_at)
      VALUES(?, 'user', ?, '[]', '{}', ?, ?, ?, ?)`,
     [chat.id, content, chat.provider, chat.model, JSON.stringify(attachments || []), Date.now()],
   ).lastInsertRowid;
+  indexMessage(id, content);
+  return id;
 }
 
 /**
@@ -135,6 +174,7 @@ export function insertUserMessage(chat, content, attachments = []) {
  */
 export function insertAssistantMessage(chat, p = {}) {
   const t = Date.now();
+  const text = String(p.content || '');
   const id = run(
     `INSERT INTO messages(chat_id, role, content, citations, context_meta, provider, model,
                           prompt_tokens, completion_tokens, latency_ms, error_code, truncated, retrieval_miss,
@@ -142,7 +182,7 @@ export function insertAssistantMessage(chat, p = {}) {
      VALUES(?, 'assistant', ?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     [
       chat.id,
-      String(p.content || ''),
+      text,
       JSON.stringify(p.citations || []),
       JSON.stringify(p.contextMeta || {}),
       chat.provider,
@@ -153,12 +193,13 @@ export function insertAssistantMessage(chat, p = {}) {
       p.errorCode || null,
       p.truncated ? 1 : 0,
       p.retrievalMiss ? 1 : 0,
-      JSON.stringify(p.toolCalls || []),
+      JSON.stringify(compactToolCalls(p.toolCalls)),
       JSON.stringify(p.attachments || []),
       t,
     ],
   ).lastInsertRowid;
   run('UPDATE chats SET updated_at = ? WHERE id = ?', [t, chat.id]);
+  indexMessage(id, text);
   return id;
 }
 

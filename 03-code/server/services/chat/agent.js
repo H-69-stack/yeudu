@@ -324,5 +324,14 @@ export function describeEngine() {
     maxToolRounds: config.chat.maxToolRounds ?? 5,
     hasKey: hasKey(config.chat.provider || 'deepseek'),
     model: resolveModel(config.chat.provider || 'deepseek') || config.chat.model,
+    // v6 研究编排能力闸（只反映配置开没开；tools 引擎才会真正注册工具）
+    capabilities: {
+      compaction: config.chat.compaction?.enabled !== false,
+      todo: config.chat.todo?.enabled !== false,
+      skill: config.chat.skill?.enabled !== false,
+      subagent: config.chat.subagent?.enabled !== false,
+      workflow: config.chat.workflow?.enabled !== false,
+      sessionSearch: config.chat.sessionSearch?.enabled !== false,
+    },
   };
 }

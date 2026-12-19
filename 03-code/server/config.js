@@ -8,6 +8,7 @@
  *  - 路径统一在这里 resolve，并且在这里创建目录（其余模块不创建目录）。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -25,13 +26,29 @@ const BUILTIN_DEFAULTS = {
     unpaywallEmail: '',
     minPdfBytes: 8192,
     requestIntervalMs: 3000,
+    // 出版商站点的礼貌间隔（arXiv 用上面的 3s；其它站点每条请求至少隔这么久），
+    // 防止批量补 PDF 时在同一个站点上连点，触发反爬或「下载额度过量」提示。
+    hostIntervalMs: 2000,
+    // 上游 429/401/403/451 后，该站点在我们的进程内冷却多久不再自动请求（默认 30 分钟）
+    blockCooldownMs: 1800000,
     maxAttempts: 3,
+    // 浏览器扩展「零直连」入库（DESIGN §7）：只接受浏览器下载目录内的本机文件路径。
+    // 留空 = 系统下载目录（os.homedir()/Downloads）；不参与 resolvePaths 的 ROOT 拼接。
+    browserDownloadDir: '',
+    importFromPath: {
+      enabled: true,       // 总开关：关掉后 /asset/from-path 直接 415
+      maxAgeMs: 86400000,  // 只接受 24h 内下载的文件（防「翻出很久以前的旧文件」误入库）
+      move: false,         // 预留的服务端缺省；HTTP 接口按契约固定缺省 false（不跟随此键）
+    },
   },
   translate: {
     engine: 'deepseek',
     // AI 精排（版面复核）单独用的引擎；留空 = 跟随 translate.engine。
     // 典型分工：翻译用千问（便宜），精排用 DeepSeek（结构判断更稳）。
     refineEngine: 'deepseek',
+    // 精排专用模型名（留空 = 用 refineEngine 自己的 model）。同引擎想跑不同模型时填这里，
+    // 例：翻译用同济 DeepSeek-V4.1-Flash，精排仍用同济但换成 GLM-5.3-Flash。
+    refineModel: '',
     fallbackEngines: ['openai'],
     tgtLang: 'zh-CN',
     srcLang: 'auto',
@@ -47,11 +64,48 @@ const BUILTIN_DEFAULTS = {
     // 引擎：'legacy' = 旧的「拼 prompt 单次检索」（回退通道）；'tools' = 参照 dsh 的工具循环
     engine: 'legacy',
     // tools 引擎的工具清单（名字与 dsh litagent 的 lit-*.ts 一致；没列出的工具模型看不到）
-    tools: ['lit_search', 'lit_read', 'lit_translation'],
-    maxToolCallsPerTurn: 8,  // 每轮工具调用总次数上限（成本闸；用尽后强制收尾一次）
-    maxToolRounds: 5,        // 工具循环最大轮数（防止模型反复绕圈）
+    tools: [
+      'lit_search',
+      'lit_read',
+      'lit_translation',
+      'todo_write',
+      'skill',
+      'session_search',
+      'subagent',
+      'workflow',
+    ],
+    maxToolCallsPerTurn: 30, // 每轮工具调用总次数上限（成本闸；用尽后进入收尾轮直接作答）
+    maxToolRounds: 12,       // 工具循环最大轮数（要够跑完 skill→todo→检索→分段读原文）
+    maxContinuations: 2,     // 单轮输出被 max_tokens 截断时自动续写的段数（长文档一次写不完）
+    maxTurnMs: 900000,       // 整轮上限：含自动续写的长文档可能要 10 分钟以上
     // 每会话每工具的配额（跨轮；数据源是落库的工具调用日志）。例：{ lit_page_image: 20 }
-    maxCallsPerSession: {},
+    maxCallsPerSession: {
+      todo_write: 20,
+      skill: 8,
+      session_search: 8,
+      subagent: 4,
+      workflow: 2,
+    },
+    // 上下文压缩（compaction）：工具循环每轮前检查，超过 triggerChars 就把
+    // 「summary_upto 之后、最近 keepTurns*2 条之前」的消息压成八节摘要（见设计 §5）。
+    compaction: {
+      enabled: true,
+      triggerChars: 24000,
+      keepTurns: 4,
+      maxSummaryChars: 1600,
+      maxTokens: 1200,
+      model: null, // null = 跟随 chat.model
+    },
+    // 待办清单（todo_write）：状态由工具返回值 + tool_calls.details 承载，不建表
+    todo: { enabled: true, allowParallel: false, maxItems: 50 },
+    // 技能（skill）：03-code/skills/<name>/SKILL.md，每次调用现扫、不缓存
+    skill: { enabled: true, maxCatalogChars: 4000, maxContentChars: 20000 },
+    // 子代理（subagent）：同步、只读、无递归；下面的预算都是硬闸
+    subagent: { enabled: true, maxRounds: 3, maxToolCalls: 4, maxTokens: 1400, timeoutMs: 180000 },
+    // 工作流（workflow）：node:vm 沙箱脚本编排多个子代理
+    workflow: { enabled: true, maxAgents: 24, maxRuntimeMs: 300000, maxScriptChars: 20000 },
+    // 会话检索（session_search）：走 messages_fts，FTS 不可用时降级 LIKE
+    sessionSearch: { enabled: true, limit: 8, maxSnippetChars: 240, includeArchived: false },
     // 视觉通道（lit_page_image）：**默认关闭**（写/重工具默认关，与 dsh 一致）。
     // 打开需要同时满足：enabled=true、渲染器可解析（playwright + Chromium + pdf.js 资产面）、
     // 且名字出现在上面的 chat.tools 里。配额默认值见 pageImage.maxCallsPerSession。
@@ -83,9 +137,11 @@ const BUILTIN_DEFAULTS = {
     },
     // 写工具总闸：**默认只读**（对齐 dsh 的 sandbox 默认 read-only）。开了也还要把工具列进 chat.tools
     allowWrite: false,
-    maxTokens: 1600,
+    // 单轮输出上限：精读讲解这类长文档一次要写 3-6k tokens，
+    // 1600 会在表格/公式中途硬截断（deepseek-chat 上限 8192）
+    maxTokens: 8000,
     temperature: 0.3,
-    timeoutMs: 90000,
+    timeoutMs: 300000,
     historyTurns: 4,
     retrieveTopK: 24,
     retrieveChars: 3600,
@@ -95,6 +151,43 @@ const BUILTIN_DEFAULTS = {
     mockChunkDelayMs: 260,   // 仅 mock 引擎：每块之间的延迟，用于演示流式与取消
   },
   budget: { dailyTokens: 800000, jobTokens: 300000 },
+  // 多库集成：文献清单根目录。留空 = 03-code 的上两级（D:\A-knowledge），
+  // 各研究文件夹的 CSV 都在这个目录下；相对路径相对项目根解析。
+  libraries: { rootDir: '' },
+  // 外部标识符补全（DOI / arXiv）。mailto 填上后 Crossref 会给礼貌池更稳的配额；
+  // minTitleScore 越高越保守（0.96 表示标题二元组相似度必须 ≥96% 才采用）。
+  enrich: {
+    mailto: '',
+    delayMs: 250,
+    timeoutMs: 8000,
+    minTitleScore: 0.96,
+    arxivMinScore: 0.97,
+    // 年份容忍度：默认 1（±1 年内）；版本/重印本批量补全时可临时调到 3~5
+    yearTolerance: 1,
+    maxBatch: 50,
+  },
+  // 内容简介（详情页「内容简介」卡）：由 LLM 依据题录 + 摘要生成 4–6 句中文导读。
+  // concurrency 是单批并发；abstractConcurrency 是 Crossref 摘要抓取的并发；
+  // arxivGapMs 是 arXiv 批量接口之间的礼貌间隔（官方要求 ≥3s）。
+  intro: {
+    provider: 'deepseek',
+    model: 'deepseek-chat',
+    temperature: 0.4,
+    maxTokens: 700,
+    timeoutMs: 90000,
+    concurrency: 4,
+    abstractConcurrency: 5,
+    arxivGapMs: 3200,
+    maxBatch: 200,
+  },
+  // 精选与最新（详情/列表的「最值得读的 10 篇」）：Crossref 被引次数 + 权威加权算 pick_score。
+  // mailto 会拼进 Crossref 请求（礼貌池）；delayMs 是每个 DOI 之间的间隔。
+  metrics: {
+    mailto: '',
+    concurrency: 3,
+    delayMs: 150,
+    timeoutMs: 8000,
+  },
   extract: {
     paragraphChars: 600,
     useLayout: true,
@@ -124,9 +217,15 @@ function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
+const UNSAFE_KEY_SEGMENTS = new Set(['__proto__', 'prototype', 'constructor']);
+function hasUnsafeKeySegment(key) {
+  return String(key).split('.').some((part) => UNSAFE_KEY_SEGMENTS.has(part));
+}
+
 function deepMerge(base, patch) {
   const out = Array.isArray(base) ? [...base] : { ...base };
   for (const [k, v] of Object.entries(patch || {})) {
+    if (UNSAFE_KEY_SEGMENTS.has(k)) continue;
     if (isPlainObject(v) && isPlainObject(out[k])) out[k] = deepMerge(out[k], v);
     else if (v !== undefined) out[k] = v;
   }
@@ -184,7 +283,32 @@ function resolvePaths(cfg) {
   cfg.download.downloadDir = path.isAbsolute(cfg.download.downloadDir)
     ? cfg.download.downloadDir
     : path.join(ROOT, cfg.download.downloadDir);
+  // browserDownloadDir 与上面两个不同：**空字符串是合法值**，含义是「系统下载目录」。
+  // 空串若被拼成 ROOT 会变成项目内路径，所以只为非空值做相对路径解析。
+  if (cfg.download.browserDownloadDir) {
+    cfg.download.browserDownloadDir = path.isAbsolute(cfg.download.browserDownloadDir)
+      ? cfg.download.browserDownloadDir
+      : path.join(ROOT, cfg.download.browserDownloadDir);
+  }
+  // 文献清单根目录：空串 = 交给 server/libraries.js 推导（03-code 的上两级）
+  if (cfg.libraries && cfg.libraries.rootDir) {
+    cfg.libraries.rootDir = path.isAbsolute(cfg.libraries.rootDir)
+      ? cfg.libraries.rootDir
+      : path.join(ROOT, cfg.libraries.rootDir);
+  }
   return cfg;
+}
+
+/**
+ * 浏览器下载目录（扩展 from-path 入库的根）。
+ * 配置为空 = 系统下载目录（os.homedir()/Downloads）。这是唯一把「空」解释成
+ * 家目录的地方：resolvePaths 不能替它做决定，否则会得到 <项目根>/Downloads。
+ * @returns {string} 绝对路径（不保证存在）
+ */
+export function resolveBrowserDownloadDir() {
+  const dir = String(config.download.browserDownloadDir || '').trim();
+  if (!dir) return path.join(os.homedir(), 'Downloads');
+  return path.isAbsolute(dir) ? path.resolve(dir) : path.resolve(ROOT, dir);
 }
 
 /** 阶段一：内置默认 + config.local.json + env */
@@ -213,7 +337,7 @@ export function applyDbSettings(all) {
     return config;
   }
   for (const row of rows) {
-    if (NON_APPLICABLE.has(row.key)) continue;
+    if (NON_APPLICABLE.has(row.key) || hasUnsafeKeySegment(row.key)) continue;
     setByPath(config, row.key, parseLoose(row.value));
   }
   resolvePaths(config);
@@ -229,6 +353,7 @@ function parseLoose(text) {
 }
 
 function setByPath(obj, dotted, value) {
+  if (hasUnsafeKeySegment(dotted)) return;
   const parts = dotted.split('.');
   let cur = obj;
   for (let i = 0; i < parts.length - 1; i += 1) {
@@ -241,6 +366,7 @@ function setByPath(obj, dotted, value) {
 }
 
 function getByPath(obj, dotted) {
+  if (hasUnsafeKeySegment(dotted)) return undefined;
   return dotted.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
 }
 
@@ -258,7 +384,7 @@ export function flattenConfig(obj = config, prefix = '', out = {}) {
 const SETTABLE_PREFIXES = ['translate.engines.', 'chat.', 'translate.', 'download.', 'budget.', 'extract.', 'server.logLevel'];
 
 export function isSettableKey(key) {
-  if (NON_SETTABLE.has(key)) return false;
+  if (hasUnsafeKeySegment(key) || NON_SETTABLE.has(key)) return false;
   if (getByPath(config, key) !== undefined) return true;
   return SETTABLE_PREFIXES.some((p) => (p.endsWith('.') ? key.startsWith(p) : key === p));
 }

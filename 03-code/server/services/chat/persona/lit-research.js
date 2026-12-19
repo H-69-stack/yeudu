@@ -20,10 +20,42 @@ const IMAGE_BOUNDARY = [
 ].join('\n');
 
 /**
- * @param {{canSeeImages?:boolean, canWrite?:boolean}} [opts]
+ * 技能目录分节（catalog 由 `services/chat/skills.js` 现扫生成，persona 只做拼装保持纯函数）。
+ * @param {string} catalog `## 可用技能\n- name: description…`
+ * @returns {string}
+ */
+export function skillCatalogSection(catalog) {
+  const body = String(catalog || '').trim();
+  if (!body) return '';
+  return [
+    '## 技能（skill）',
+    body,
+    '- 任务与某个技能匹配时，**先调用 `skill` 工具**读取完整说明，再按说明执行；不要凭技能名猜内容。',
+    '- 用户消息首行是 `/技能名` 时，表示用户已显式指定该技能：先读取它，再回答。',
+  ].join('\n');
+}
+
+/**
+ * 压缩摘要分节：解释 system 末尾的【更早对话摘要】是什么、能怎么用、不能怎么用。
+ * @param {boolean} enabled 有压缩能力（chat.compaction.enabled）时才注入
+ * @returns {string}
+ */
+export function compactionNoteSection(enabled) {
+  if (!enabled) return '';
+  return [
+    '## 更早对话摘要',
+    '- 当上下文超过预算时，更早的轮次会被压缩成 system 末尾的【更早对话摘要】；最近几轮仍是原文。',
+    '- 摘要只保留意图、结论、路径/编号/数值等锚点，**可能丢掉细节**：需要精确原文时重新用工具查，不要凭摘要复述。',
+    '- 摘要里的旧结论与工具新返回的证据冲突时，以新证据为准，并说明差异。',
+    '- 用户问「我们之前说过什么」而摘要里没有时，先调用 `session_search` 检索历史会话，仍没有就如实说找不到。',
+  ].join('\n');
+}
+
+/**
+ * @param {{canSeeImages?:boolean, canWrite?:boolean, skillCatalog?:string, compaction?:boolean}} [opts]
  */
 export function personaText(opts = {}) {
-  const { canSeeImages = false, canWrite = false } = opts;
+  const { canSeeImages = false, canWrite = false, skillCatalog = '', compaction = false } = opts;
   const parts = [
     [
       '## 角色',
@@ -36,6 +68,10 @@ export function personaText(opts = {}) {
       '- 工具说「未命中/没有段落/暂无译文」时，如实告诉用户，可以换个关键词再试一次，但不要编造。',
     ].join('\n'),
   ];
+  const skills = skillCatalogSection(skillCatalog);
+  if (skills) parts.push(skills);
+  const compactionNote = compactionNoteSection(compaction);
+  if (compactionNote) parts.push(compactionNote);
   if (canSeeImages) parts.push(IMAGE_BOUNDARY);
   parts.push(
     [

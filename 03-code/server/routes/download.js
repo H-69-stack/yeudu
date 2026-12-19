@@ -3,7 +3,7 @@
  * 幂等检查顺序：① 文件在位 → 200 alreadyDownloaded ② 有活跃 job → 200 reused ③ 插入 queued。
  */
 import { Router } from 'express';
-import { createDownload } from '../services/downloader.js';
+import { createDownload, hostCooldownSnapshot, clearHostCooldowns } from '../services/downloader.js';
 import { AppError } from '../errors.js';
 import { WORK_NO_PATTERN } from '../middleware/validate.js';
 
@@ -28,6 +28,17 @@ export function downloadRoutes() {
     } catch (e) {
       next(e);
     }
+  });
+
+  // 站点冷却：查看 / 手动解除（误判为「被封」时用）
+  r.get('/download/hosts', (req, res) => {
+    res.json({ ok: true, items: hostCooldownSnapshot() });
+  });
+
+  r.post('/download/hosts/reset', (req, res) => {
+    const host = String((req.body && req.body.host) || '').trim();
+    const cleared = clearHostCooldowns(host || null);
+    res.json({ ok: true, cleared, items: hostCooldownSnapshot() });
   });
 
   return r;

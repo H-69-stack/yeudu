@@ -9,6 +9,21 @@
  */
 import { api } from './api.js';
 import { toast } from './ui.js';
+import {
+  cardKindForTool,
+  createCardForDetails,
+  detailsKind,
+  genericToolCard,
+  normalizeTodoDetails,
+  parseDetails,
+  placeholderCard,
+  renderTodoSummary,
+  skillCard,
+  subagentCard,
+  todoCard,
+  todoStatusMeta,
+  workflowCard,
+} from './chat-cards.js';
 
 /** Markdown 三件套是否就绪（reader.html 同步引入；缺失时自动退回纯文本，不让对话挂掉）。 */
 const MD_OK = Boolean(window.marked && window.DOMPurify);
@@ -68,54 +83,10 @@ function addCodeCopy(bubble) {
 }
 
 /**
- * 工具卡片（tools 引擎）：把 `tool` / `tool_result` 事件渲染成一行过程提示。
- * 只显示「做了什么 + 花了多久」，不展开工具返回内容（原文展示在回答里，避免重复）。
+ * 工具卡片：普通工具沿用原 `.tool-card` 单行提示；todo / subagent / workflow /
+ * skill / session_search 由 chat-cards.js 渲染成可展开的 DSH 式卡片。
+ * 本文件只负责事件接线与状态映射（liveCards / subagentCards / workflowCards）。
  */
-const TOOL_LABELS = { lit_search: '检索文献', lit_read: '读原文', lit_translation: '读译文' };
-
-function summarizeToolArgs(name, args = {}) {
-  if (name === 'lit_search') return args.q ? `「${String(args.q).slice(0, 36)}」` : '';
-  if (name === 'lit_read' || name === 'lit_translation') {
-    const no = args.no ? `${args.no} ` : '';
-    const from = args.from || 1;
-    return `${no}p${from}${args.to ? `-${args.to}` : ' 起'}`;
-  }
-  const s = JSON.stringify(args || {});
-  return s && s !== '{}' ? s.slice(0, 48) : '';
-}
-
-function makeToolCard({ name, args }) {
-  const el = document.createElement('div');
-  el.className = 'tool-card running';
-  const dot = document.createElement('span');
-  dot.className = 'tdot';
-  const label = document.createElement('span');
-  label.className = 'tname';
-  label.textContent = TOOL_LABELS[name] || name;
-  const arg = document.createElement('span');
-  arg.className = 'targ';
-  arg.textContent = summarizeToolArgs(name, args);
-  const meta = document.createElement('span');
-  meta.className = 'tmeta';
-  meta.textContent = '运行中…';
-  el.append(dot, label, arg, meta);
-  return {
-    el,
-    finish(p = {}) {
-      el.classList.remove('running');
-      el.classList.add(p.ok ? 'ok' : 'fail');
-      if (!p.ok) {
-        meta.textContent = '失败';
-        el.title = p.error || '工具执行失败';
-        return;
-      }
-      const bits = [];
-      if (p.ms) bits.push(`${p.ms} ms`);
-      if (p.chars) bits.push(`${p.chars} 字`);
-      meta.textContent = bits.join(' · ') || '完成';
-    },
-  };
-}
 
 /**
  * 把一张图片附件渲染进气泡下方（tools 引擎的 `image` 事件 / 历史消息的 attachments）。
@@ -168,8 +139,23 @@ export class ChatPanel {
     this.ctl = null;
     /** 待发送的用户附件（上传成功后累积，发送时随消息一起带走） */
     this.pendingAttachments = [];
+    /** 本轮 SSE 卡片：tool id → {kind, card, done}；子代理/工作流 id → 卡片 */
+    this.liveCards = new Map();
+    this.subagentCards = new Map();
+    this.workflowCards = new Map();
+    this._todoCard = null;
+    this._skillCard = null;
+    this._pendingSubagent = null;
+    this._pendingWorkflow = null;
+    /** 当前正在产事件的子代理/工作流卡（tool 事件与无 id 事件都路由到它） */
+    this._activeSubagent = null;
+    this._activeWorkflow = null;
+    this._compactionNote = null;
+    this._renderTimer = null;
+    this._chats = [];
     this.el = {
       msgs: document.getElementById('chatMsgs'),
+      todo: document.getElementById('chatTodo'),
       text: document.getElementById('chatText'),
       send: document.getElementById('btnSend'),
       stop: document.getElementById('btnStop'),
@@ -180,6 +166,14 @@ export class ChatPanel {
       attach: document.getElementById('chatFile'),
       btnAttach: document.getElementById('btnAttach'),
       pending: document.getElementById('chatPending'),
+      title: document.getElementById('chatTitle'),
+      expand: document.getElementById('btnChatExpand'),
+      context: document.getElementById('chatContext'),
+      rail: document.getElementById('chatRail'),
+      railChats: document.getElementById('railChats'),
+      railNew: document.getElementById('railNewChat'),
+      railSearch: document.getElementById('railSearch'),
+      railWork: document.getElementById('railWork'),
     };
     this.bind();
   }
@@ -187,10 +181,36 @@ export class ChatPanel {
   bind() {
     this.el.send.addEventListener('click', () => this.send());
     this.el.text.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') this.send();
+      // 输入法组合期间不抢 Enter；Esc Esc 停止生成（DSH 习惯）
+      if (e.isComposing) return;
+      if (e.key === 'Escape') {
+        if (!this.streaming) return;
+        const now = Date.now();
+        if (this._lastEsc && now - this._lastEsc < 650) {
+          this._lastEsc = 0;
+          this.stop();
+        } else {
+          this._lastEsc = now;
+        }
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        this.send();
+      }
     });
+    this.el.text.addEventListener('input', () => this.autoGrow());
+    if (this.el.expand) {
+      this.el.expand.addEventListener('click', () => this.toggleFull());
+    }
+    // 截屏后直接 Ctrl+V：把剪贴板里的图片/文件当附件上传；纯文本粘贴保持原样
+    this.el.text.addEventListener('paste', (e) => this.onPaste(e));
     this.el.stop.addEventListener('click', () => this.stop());
     this.el.newChat.addEventListener('click', () => this.createChat());
+    if (this.el.railNew) this.el.railNew.addEventListener('click', () => this.createChat());
+    if (this.el.railSearch) {
+      this.el.railSearch.addEventListener('input', () => this.renderRail());
+    }
     // 多模态：附件按钮 → 打开文件选择；选择后逐文件上传
     if (this.el.btnAttach && this.el.attach) {
       this.el.btnAttach.addEventListener('click', () => this.el.attach.click());
@@ -203,7 +223,12 @@ export class ChatPanel {
     this.el.select.addEventListener('change', () => {
       this.chatId = this.el.select.value ? Number(this.el.select.value) : null;
       if (this.chatId) this.loadMessages();
-      else this.el.msgs.textContent = '';
+      else {
+        this.el.msgs.textContent = '';
+        this.clearTodoBar();
+      }
+      this.updateTitle();
+      this.renderRail();
     });
     this.el.askSel.addEventListener('click', () => {
       const sel = this.getSelection ? this.getSelection() : null;
@@ -219,9 +244,53 @@ export class ChatPanel {
         b.addEventListener('click', () => {
           this.el.text.value = b.dataset.q || '';
           this.el.text.focus();
+          this.autoGrow();
         });
       });
     }
+  }
+
+  /** 输入框随内容长高，最高 180px（DSH composer 的手感） */
+  autoGrow() {
+    const t = this.el.text;
+    if (!t) return;
+    t.style.height = 'auto';
+    t.style.height = `${Math.min(180, Math.max(24, t.scrollHeight))}px`;
+  }
+
+  /** 会话标题：下拉选项的显示名去掉「 · 条数 · 时间」尾巴 */
+  updateTitle() {
+    if (!this.el.title) return;
+    const opt = this.el.select && this.el.select.selectedOptions && this.el.select.selectedOptions[0];
+    const raw = opt && opt.value ? String(opt.textContent || '') : '';
+    const title = raw.split(' · ')[0].trim();
+    this.el.title.textContent = title || '新对话';
+    this.renderRail();
+  }
+
+  /** 全屏对话；再次点击回到右侧抽屉 */
+  toggleFull() {
+    const on = document.body.classList.toggle('chat-full');
+    if (this.el.expand) {
+      this.el.expand.textContent = on ? '⤡' : '⤢';
+      this.el.expand.title = on ? '退出全屏' : '全屏对话';
+      this.el.expand.setAttribute('aria-pressed', String(on));
+    }
+    this.renderRail();
+    setTimeout(() => this.scrollToEnd(), 40);
+  }
+
+  /** meta 事件里的 contextChars → composer 左侧的上下文 chip */
+  updateContextChip(payload) {
+    const n = Number(payload && payload.contextChars);
+    if (!this.el.context) return;
+    if (!Number.isFinite(n) || n <= 0) {
+      this.el.context.hidden = true;
+      return;
+    }
+    this.el.context.hidden = false;
+    this.el.context.textContent = n >= 1000 ? `上下文 ${(n / 1000).toFixed(1)}k` : `上下文 ${n} 字`;
+    this.el.context.title = '本轮发送给模型的上下文字符数（含历史与检索段落）';
   }
 
   async init() {
@@ -239,17 +308,61 @@ export class ChatPanel {
   }
 
   renderChatList(chats) {
+    this._chats = Array.isArray(chats) ? chats : [];
     const sel = this.el.select;
     sel.textContent = '';
     const opt0 = document.createElement('option');
     opt0.value = '';
-    opt0.textContent = chats.length ? '（选择会话）' : '（还没有会话）';
+    opt0.textContent = this._chats.length ? '（选择会话）' : '（还没有会话）';
     sel.append(opt0);
-    for (const c of chats) {
+    for (const c of this._chats) {
       const o = document.createElement('option');
       o.value = String(c.chatId);
       o.textContent = `${c.title || '未命名'} · ${c.messageCount} 条 · ${new Date(c.updatedAt).toLocaleString()}`;
       sel.append(o);
+    }
+    this.renderRail();
+  }
+
+  /** 全屏工作台的左侧会话列表；抽屉模式不显示（CSS 控制） */
+  renderRail() {
+    const box = this.el.railChats;
+    if (!box) return;
+    if (this.el.railWork) {
+      const crumb = document.getElementById('docTitle') || document.getElementById('crumbWork');
+      const t = crumb && crumb.textContent ? crumb.textContent.trim() : '';
+      this.el.railWork.textContent = t && t !== '阅读' && t !== '文献详情' ? t : '未选择文献';
+    }
+    const q = this.el.railSearch ? this.el.railSearch.value.trim().toLowerCase() : '';
+    const list = q
+      ? this._chats.filter((c) => String(c.title || '').toLowerCase().includes(q))
+      : this._chats;
+    box.textContent = '';
+    if (!list.length) {
+      const empty = document.createElement('div');
+      empty.className = 'rail-empty';
+      empty.textContent = this._chats.length ? '没有匹配的会话' : '还没有会话';
+      box.append(empty);
+      return;
+    }
+    for (const c of list) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `rail-chat${String(c.chatId) === String(this.chatId) ? ' active' : ''}`;
+      const title = document.createElement('span');
+      title.className = 'rail-chat-title';
+      title.textContent = c.title || '未命名会话';
+      const meta = document.createElement('span');
+      meta.className = 'rail-chat-meta';
+      meta.textContent = `${c.messageCount || 0} 条 · ${new Date(c.updatedAt).toLocaleDateString()}`;
+      b.append(title, meta);
+      b.addEventListener('click', () => {
+        this.chatId = Number(c.chatId);
+        this.el.select.value = String(c.chatId);
+        this.loadMessages();
+        this.renderRail();
+      });
+      box.append(b);
     }
   }
 
@@ -261,6 +374,9 @@ export class ChatPanel {
       this.renderChatList(chats);
       this.el.select.value = String(out.chatId);
       this.el.msgs.textContent = '';
+      this.clearTodoBar();
+      this._compactionNote = null;
+      this.updateTitle();
       toast('已新建会话（provider/model 在此刻固定）', 'ok');
     } catch (e) {
       toast(`新建会话失败：${e.message}（${e.code}）`, 'err', 5000);
@@ -270,13 +386,27 @@ export class ChatPanel {
   async loadMessages() {
     const out = await api.get(`/api/chats/${this.chatId}/messages`);
     this.el.msgs.textContent = '';
+    this._compactionNote = null;
+    this._todoCard = null;
+    this._skillCard = null;
+    this._pendingSubagent = null;
+    this._pendingWorkflow = null;
+    this._activeSubagent = null;
+    this._activeWorkflow = null;
+    this.liveCards = new Map();
+    this.subagentCards = new Map();
+    this.workflowCards = new Map();
     for (const m of out.messages) this.appendMessage(m);
+    // todo 栏是「当前任务状态」而非过程卡片：加载历史时用最后一条 todo details 重建
+    this.restoreTodoBar(out.messages);
+    this.updateTitle();
     this.scrollToEnd();
   }
 
   appendMessage(m) {
     const wrap = document.createElement('div');
     wrap.className = `msg ${m.role}`;
+    if (m.id !== undefined && m.id !== null) wrap.dataset.messageId = String(m.id);
     const who = document.createElement('div');
     who.className = 'who';
     who.textContent = m.role === 'user' ? '我' : `助手${m.model ? ` · ${m.model}` : ''}`;
@@ -304,13 +434,17 @@ export class ChatPanel {
       this.appendUserAttachments(bubble, m.attachments, this.chatId);
     }
 
-    // tools 引擎的历史消息：把当时调用的工具回显成卡片（读历史也能看出「它看了什么」）
+    // tools 引擎的历史消息：按 toolCalls[].details.kind 回放结构化卡片；无 details 退回普通工具行
     if (Array.isArray(m.toolCalls) && m.toolCalls.length) {
       const box = document.createElement('div');
       box.className = 'tool-cards';
       for (const t of m.toolCalls) {
-        const card = makeToolCard({ name: t.name, args: t.args });
-        card.finish({ ok: t.ok, ms: t.ms, chars: t.chars, error: t.error });
+        const src = t && typeof t === 'object' ? t : {};
+        const card = src.details
+          ? createCardForDetails(src.details, this.cardOpts())
+          : genericToolCard({ name: src.name, args: src.args });
+        // 历史 details 已含终态；外层 ok/ms/chars 再兜一层（老数据没有 details.status）
+        card.update({ name: src.name, args: src.args, ok: src.ok, ms: src.ms, chars: src.chars, error: src.error, details: src.details });
         box.append(card.el);
       }
       wrap.insertBefore(box, bubble);
@@ -343,7 +477,34 @@ export class ChatPanel {
           toast('当前环境不支持自动复制', 'warn');
         }
       });
+      const save = document.createElement('button');
+      save.type = 'button';
+      save.textContent = '导出 .md';
+      save.title = '把这条回答的 Markdown 原文下载到本地';
+      save.addEventListener('click', () => {
+        const text = bubble._raw != null ? bubble._raw : bubble.textContent;
+        try {
+          const heading = /^#{1,6}\s+(.+)$/m.exec(text);
+          const stem = (heading ? heading[1] : '回答')
+            .replace(/[\\/:*?"<>|]/g, '')
+            .replace(/\s+/g, '-')
+            .slice(0, 48) || '回答';
+          const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `${stem}.md`;
+          document.body.append(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          toast('已导出 Markdown', 'ok', 1600);
+        } catch (e) {
+          toast(`导出失败：${e.message}`, 'err', 3000);
+        }
+      });
       actions.append(copy);
+      actions.append(save);
       wrap.append(actions);
     }
 
@@ -411,6 +572,7 @@ export class ChatPanel {
     }
 
     this.el.text.value = '';
+    this.autoGrow();
     // 捕获本次要带走的附件（随后清空待发区），让乐观渲染的用户气泡立即显示图片/文件
     const userAtts = this.pendingAttachments.slice();
     this.appendMessage({ role: 'user', content, citations: [], attachments: userAtts });
@@ -436,8 +598,16 @@ export class ChatPanel {
     let citations = [];
     let finished = false;
     let retrievalMiss = false;
-    /** tool id → card（tool_result 回来时更新同一张卡） */
-    const toolCards = new Map();
+    // 每轮重建：tool id → {kind, card}；子代理/工作流事件按 id 复用同一张卡
+    this.liveCards = new Map();
+    this.subagentCards = new Map();
+    this.workflowCards = new Map();
+    this._todoCard = null;
+    this._skillCard = null;
+    this._pendingSubagent = null;
+    this._pendingWorkflow = null;
+    this._activeSubagent = null;
+    this._activeWorkflow = null;
 
     try {
       const res = await fetch(`/api/chats/${this.chatId}/messages`, {
@@ -476,14 +646,19 @@ export class ChatPanel {
               payload = {};
             }
             if (ev === 'tool') {
-              const card = makeToolCard({ name: payload.name, args: payload.args });
-              toolCards.set(payload.id, card);
-              toolBox.append(card.el);
-              this.scrollToEnd();
+              this.handleToolEvent(payload, toolBox);
             } else if (ev === 'tool_result') {
-              const card = toolCards.get(payload.id);
-              if (card) card.finish(payload);
-              this.scrollToEnd();
+              this.handleToolResult(payload, toolBox);
+            } else if (ev === 'todo') {
+              this.handleTodo(payload, toolBox);
+            } else if (ev === 'skill') {
+              this.handleSkill(payload, toolBox);
+            } else if (ev === 'subagent') {
+              this.handleSubagent(payload, toolBox);
+            } else if (ev === 'workflow') {
+              this.handleWorkflow(payload, toolBox);
+            } else if (ev === 'compaction') {
+              this.handleCompaction(payload);
             } else if (ev === 'image' && payload.attachmentId) {
               appendImage(bubble, payload, this.chatId);
               this.scrollToEnd();
@@ -501,10 +676,13 @@ export class ChatPanel {
               this.scrollToEnd();
             } else if (ev === 'citation' && payload.citations) {
               citations = payload.citations;
-            } else if (ev === 'meta' && payload.retrievalMiss) {
-              retrievalMiss = true;
+            } else if (ev === 'meta') {
+              if (payload.retrievalMiss) retrievalMiss = true;
+              this.updateContextChip(payload);
             } else if (ev === 'done') {
               finished = true;
+              // 流正常结束时还没收到 tool_result 的卡片不应永久转圈
+              this.finalizeLiveCards('未返回结果', 'error');
               if (payload.retrievalMiss) retrievalMiss = true;
               if (payload.noCitation) {
                 noCite.textContent = '本回答未引用原文段落（可能在文献中没有依据）';
@@ -514,6 +692,7 @@ export class ChatPanel {
               noCite.textContent = `出错了：${payload.code || ''} ${payload.message || ''}`;
               noCite.hidden = false;
               if (!text) bubble.textContent = '（没有返回内容，见下方错误信息）';
+              this.finalizeLiveCards(payload.message || '执行出错', 'error');
             }
           }
           idx = buf.indexOf('\n\n');
@@ -539,6 +718,11 @@ export class ChatPanel {
       if (text) {
         renderMarkdown(bubble, text);
         addCodeCopy(bubble);
+      }
+      // 断线 / 取消时把仍在运行的卡片收尾（已完成的卡不动）
+      if (!finished) {
+        const aborted = Boolean(this.ctl && this.ctl.signal.aborted);
+        this.finalizeLiveCards(aborted ? '已取消' : '连接中断', aborted ? 'canceled' : 'error');
       }
       this.streaming = false;
       this.el.send.disabled = false;
@@ -569,7 +753,362 @@ export class ChatPanel {
     this.scrollToEnd();
   }
 
+  // ── DSH 式卡片：SSE 事件接线与 todo 栏 ──────────────────────────────────────
+
+  /** 卡片回调：会话检索结果点击后切到对应会话 */
+  cardOpts() {
+    return { onOpenChat: (result) => this.openChat(result) };
+  }
+
+  /** tool 事件：先放一张占位卡；收到 details 后可能原地升级成专用卡 */
+  handleToolEvent(payload = {}, toolBox) {
+    const card = placeholderCard(payload.name, payload.args || {}, this.cardOpts());
+    const kind = cardKindForTool(payload.name);
+    this.liveCards.set(payload.id, { kind, card, done: false });
+    if (kind === 'subagent') this._pendingSubagent = card;
+    else if (kind === 'workflow') this._pendingWorkflow = card;
+    else if (kind === 'todo') this._todoCard = card;
+    else if (kind === 'skill') this._skillCard = card;
+    toolBox.append(card.el);
+    this.scrollToEnd();
+  }
+
+  /** tool_result：按 details.kind 分派；占位卡 kind 不符时换成正确的卡 */
+  handleToolResult(payload = {}, toolBox) {
+    const kind = detailsKind(payload.details);
+    let entry = this.liveCards.get(payload.id) || null;
+    let card = entry ? entry.card : null;
+    if (entry && kind && entry.kind !== kind) {
+      const next = createCardForDetails(payload.details, this.cardOpts());
+      if (card.el.parentNode) card.el.parentNode.replaceChild(next.el, card.el);
+      card = next;
+      entry.kind = kind;
+      entry.card = next;
+    }
+    if (!card) {
+      card = createCardForDetails(payload.details || { name: payload.name, args: payload.args }, this.cardOpts());
+      toolBox.append(card.el);
+      entry = { kind: kind || 'generic', card, done: false };
+      this.liveCards.set(payload.id, entry);
+    }
+    card.update({ ...payload, details: payload.details });
+    entry.done = true;
+    if (kind === 'todo') {
+      this.updateTodoBar(payload.details);
+    } else if (kind === 'subagent' || kind === 'workflow') {
+      const details = parseDetails(payload.details);
+      const id = details.id !== undefined && details.id !== null ? String(details.id) : '';
+      if (kind === 'subagent') {
+        if (id) this.subagentCards.set(id, { card, done: true });
+        if (this._pendingSubagent === card) this._pendingSubagent = null;
+        if (this._activeSubagent === card) this._activeSubagent = null;
+      } else {
+        if (id) this.workflowCards.set(id, { card, done: true });
+        if (this._pendingWorkflow === card) this._pendingWorkflow = null;
+        if (this._activeWorkflow === card) this._activeWorkflow = null;
+      }
+    }
+    this.scrollToEnd();
+  }
+
+  /** todo 事件：更新 todo 栏，并把本轮 todo 卡更新到最新清单 */
+  handleTodo(payload = {}, toolBox) {
+    this.updateTodoBar(payload);
+    let card = this._todoCard && this._todoCard.el.isConnected ? this._todoCard : null;
+    if (!card) {
+      for (const item of this.liveCards.values()) {
+        if (item.kind === 'todo' && item.card.el.isConnected) { card = item.card; break; }
+      }
+    }
+    if (!card) {
+      card = todoCard(payload);
+      toolBox.append(card.el);
+    }
+    this._todoCard = card;
+    card.update(payload);
+    this.scrollToEnd();
+  }
+
+  handleSkill(payload = {}, toolBox) {
+    let card = this._skillCard && this._skillCard.el.isConnected ? this._skillCard : null;
+    if (!card) {
+      card = skillCard(payload);
+      toolBox.append(card.el);
+    }
+    this._skillCard = card;
+    card.update(payload);
+    this.scrollToEnd();
+  }
+
+  /** subagent 事件：start/tool/end 全都落在同一张卡上（按 id 复用） */
+  handleSubagent(payload = {}, toolBox) {
+    const phase = payload.phase ? String(payload.phase) : '';
+    const id = payload.id !== undefined && payload.id !== null ? String(payload.id) : '';
+    const live = (card) => Boolean(card && card.el.isConnected);
+    let card = null;
+
+    if (phase === 'tool') {
+      // 内部工具事件自带的 id 是「工具调用 id」，不是子代理 id：挂到当前活跃卡
+      if (live(this._activeSubagent)) card = this._activeSubagent;
+      if (!card) {
+        for (const item of this.subagentCards.values()) {
+          if (!item.done && live(item.card)) card = item.card;
+        }
+      }
+      if (!card && live(this._pendingSubagent)) card = this._pendingSubagent;
+      if (!card) {
+        card = subagentCard(payload);
+        toolBox.append(card.el);
+      }
+      this._activeSubagent = card;
+    } else if (phase === 'start') {
+      if (live(this._pendingSubagent)) card = this._pendingSubagent;
+      if (!card && id && this.subagentCards.has(id)) card = this.subagentCards.get(id).card;
+      if (!card) {
+        card = subagentCard(payload);
+        toolBox.append(card.el);
+      }
+      this._pendingSubagent = null;
+      this._activeSubagent = card;
+      if (id) this.subagentCards.set(id, { card, done: false });
+    } else {
+      if (id && this.subagentCards.has(id)) card = this.subagentCards.get(id).card;
+      if (!card && live(this._activeSubagent)) card = this._activeSubagent;
+      if (!card && live(this._pendingSubagent)) card = this._pendingSubagent;
+      if (!card) {
+        card = subagentCard(payload);
+        toolBox.append(card.el);
+      }
+      if (this._pendingSubagent === card) this._pendingSubagent = null;
+      if (phase === 'end' || !phase) {
+        if (this._activeSubagent === card) this._activeSubagent = null;
+      }
+      if (id && phase === 'end') this.subagentCards.set(id, { card, done: true });
+    }
+    card.update(payload);
+    this.scrollToEnd();
+  }
+
+  /** workflow 事件：run-start / phase / agent-* / log / run-end 全部复用一张卡 */
+  handleWorkflow(payload = {}, toolBox) {
+    const phase = payload.phase ? String(payload.phase) : '';
+    const id = payload.id !== undefined && payload.id !== null ? String(payload.id) : '';
+    const live = (card) => Boolean(card && card.el.isConnected);
+    let card = null;
+
+    if (id && this.workflowCards.has(id)) card = this.workflowCards.get(id).card;
+    // 除 run-start 外，phase/agent-*/log/run-end 都不带 run id：挂到当前活跃卡
+    if (!card && phase !== 'run-start' && live(this._activeWorkflow)) card = this._activeWorkflow;
+    if (!card && live(this._pendingWorkflow)) card = this._pendingWorkflow;
+    if (!card) {
+      card = workflowCard(payload);
+      toolBox.append(card.el);
+    }
+    if (this._pendingWorkflow === card) this._pendingWorkflow = null;
+    if (id) this.workflowCards.set(id, { card, done: phase === 'run-end' });
+    if (phase === 'run-start' || !phase) this._activeWorkflow = card;
+    if (phase === 'run-end' && this._activeWorkflow === card) this._activeWorkflow = null;
+    card.update(payload);
+    this.scrollToEnd();
+  }
+
+  /** 压缩事件：会话顶部一条弱提示，重复事件原地更新 */
+  handleCompaction(payload = {}) {
+    if (!payload.compacted && !payload.error) return;
+    let note = this._compactionNote && this._compactionNote.isConnected ? this._compactionNote : null;
+    if (!note) {
+      note = document.createElement('div');
+      note.className = 'compaction-note';
+      const details = document.createElement('details');
+      const summary = document.createElement('summary');
+      const body = document.createElement('div');
+      body.className = 'compaction-body';
+      details.append(summary, body);
+      note.append(details);
+      note._summary = summary;
+      note._body = body;
+      this.el.msgs.insertBefore(note, this.el.msgs.firstChild);
+      this._compactionNote = note;
+    }
+    const bits = [];
+    if (payload.model) bits.push(`模型 ${payload.model}`);
+    if (payload.upto !== undefined && payload.upto !== null) bits.push(`截至消息 #${payload.upto}`);
+    if (payload.error) bits.push(`错误：${payload.error}`);
+    const detailText = bits.join(' · ');
+    note.classList.toggle('is-error', Boolean(payload.error));
+    note._summary.textContent = payload.error
+      ? '压缩未完成，继续使用完整上下文'
+      : `已压缩早前对话（摘要 ${payload.chars || 0} 字）`;
+    note._summary.title = detailText;
+    note._body.textContent = detailText;
+    note._body.hidden = !detailText;
+  }
+
+  /** 断线 / 取消 / 提前 done：只收尾仍在 running 的卡，已完成的卡保持原状态 */
+  finalizeLiveCards(reason, status = 'error') {
+    const seen = new Set();
+    const mark = (card) => {
+      if (!card || seen.has(card) || !card.el.isConnected) return;
+      seen.add(card);
+      if (typeof card.isRunning === 'function' && !card.isRunning()) return;
+      card.update({ status, ok: false, error: reason });
+    };
+    for (const item of this.liveCards.values()) mark(item.card);
+    for (const item of this.subagentCards.values()) mark(item.card);
+    for (const item of this.workflowCards.values()) mark(item.card);
+  }
+
+  // ── todo 栏（输入框上方常驻的当前任务状态） ─────────────────────────────────
+
+  /** 加载历史时用最后一条 todo details 恢复 todo 栏 */
+  restoreTodoBar(messages = []) {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const calls = messages[i] && messages[i].toolCalls;
+      if (!Array.isArray(calls)) continue;
+      for (let j = calls.length - 1; j >= 0; j -= 1) {
+        const details = calls[j] && calls[j].details;
+        if (detailsKind(details) === 'todo') {
+          this.updateTodoBar(details);
+          return;
+        }
+      }
+    }
+    this.clearTodoBar();
+  }
+
+  updateTodoBar(details) {
+    const box = this.el.todo;
+    if (!box) return;
+    const d = normalizeTodoDetails(details);
+    const total = d.counts.total || d.todos.length;
+    if (!d.todos.length && !total) {
+      this.clearTodoBar();
+      return;
+    }
+    this.todoDetails = d;
+    box.hidden = false;
+    box.textContent = '';
+    const head = document.createElement('div');
+    head.className = 'chat-todo-head';
+    const label = document.createElement('span');
+    label.className = 'ct-label';
+    label.textContent = '任务';
+    const sum = document.createElement('span');
+    sum.className = 'ct-sum';
+    sum.textContent = `${d.counts.completed}/${total}`;
+    const cur = document.createElement('span');
+    cur.className = 'ct-cur';
+    const active = d.todos.find((t) => t.status === 'in_progress');
+    if (active) cur.textContent = `· 进行中：${active.content}`;
+    else if (total && d.counts.completed >= total) cur.textContent = '· 全部完成';
+    else cur.textContent = '· 等待开始';
+    head.append(label, sum, cur);
+    const list = document.createElement('ul');
+    list.className = 'chat-todo-list';
+    for (const t of d.todos) {
+      const meta = todoStatusMeta(t.status);
+      const li = document.createElement('li');
+      li.className = `chat-todo-item ${meta.dot}`;
+      const glyph = document.createElement('span');
+      glyph.className = 'ct-glyph';
+      glyph.textContent = meta.glyph;
+      const textEl = document.createElement('span');
+      textEl.className = 'ct-text';
+      textEl.textContent = t.content;
+      li.title = meta.label;
+      li.append(glyph, textEl);
+      list.append(li);
+    }
+    box.append(head, list);
+    box.title = renderTodoSummary(d);
+  }
+
+  clearTodoBar() {
+    this.todoDetails = null;
+    const box = this.el.todo;
+    if (!box) return;
+    box.hidden = true;
+    box.textContent = '';
+    box.removeAttribute('title');
+  }
+
+  // ── 会话检索结果 → 切换历史会话 ─────────────────────────────────────────────
+
+  /**
+   * session_search 结果点击：同 work 内切换会话并高亮消息；跨 work 只提示
+   *（阅读器没有跨文献导航能力，强行跳转会把当前阅读位置弄丢）。
+   */
+  async openChat(result = {}) {
+    if (this.streaming) {
+      toast('当前回答还在生成，请先停止再切换会话', 'warn', 3000);
+      return;
+    }
+    const chatId = Number(result.chatId);
+    if (!Number.isInteger(chatId) || chatId <= 0) {
+      toast('这条结果没有可跳转的会话', 'warn', 3000);
+      return;
+    }
+    if (result.workNo !== undefined && result.workNo !== null && String(result.workNo) !== String(this.no)) {
+      const where = result.workTitle ? `《${result.workTitle}》` : `文献 ${result.workNo}`;
+      toast(`该结果属于${where}，请先在文献页打开它`, 'info', 5200);
+      return;
+    }
+    try {
+      const hasOption = Array.from(this.el.select.options).some((o) => o.value === String(chatId));
+      if (!hasOption) {
+        const chats = await api.get(`/api/chats?workNo=${encodeURIComponent(this.no)}`);
+        this.renderChatList(chats);
+      }
+      this.chatId = chatId;
+      this.el.select.value = String(chatId);
+      await this.loadMessages();
+      this.updateTitle();
+      this.highlightMessage(result.messageId);
+      toast('已切换到该历史会话', 'ok', 2000);
+    } catch (e) {
+      toast(`切换会话失败：${e.message}`, 'err', 4000);
+    }
+  }
+
+  highlightMessage(messageId) {
+    const id = Number(messageId);
+    if (!Number.isFinite(id) || id <= 0) return;
+    const target = this.el.msgs.querySelector(`[data-message-id="${id}"]`);
+    if (!target) return;
+    target.classList.add('msg-hit');
+    target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    setTimeout(() => target.classList.remove('msg-hit'), 1600);
+  }
+
   // ── 多模态上传（两步式：先传后引） ──────────────────────────────────────────
+
+  /**
+   * Ctrl+V 粘贴：剪贴板里有文件（截图通常是 image/png）就上传为待发送附件；
+   * 纯文本粘贴不拦截，保持 textarea 的默认行为。
+   * @param {ClipboardEvent} e
+   */
+  onPaste(e) {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const files = [];
+    if (dt.files && dt.files.length) files.push(...dt.files);
+    if (!files.length && dt.items) {
+      for (const item of dt.items) {
+        if (item.kind !== 'file') continue;
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (!files.length) return;
+    e.preventDefault();
+    const named = files.map((f, i) => {
+      const type = f.type || 'image/png';
+      if (f.name && f.name !== 'image.png') return f;
+      const ext = (type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+      return new File([f], `paste-${Date.now()}-${i}.${ext}`, { type, lastModified: Date.now() });
+    });
+    this.onFilesPicked(named);
+  }
 
   /** 用户选了若干文件：逐个上传，成功后累积到 pendingAttachments */
   async onFilesPicked(fileList) {

@@ -35,8 +35,17 @@ test('parseNoFromFilename：从文件名反解编号（幂等键）', () => {
   assert.equal(parseNoFromFilename('4.13__a.txt'), null);
 });
 
+test('parseNoFromFilename：多库前缀与无小数点编号都能反解', () => {
+  assert.equal(parseNoFromFilename('LW-1.19__a-survey-of-model-compression.pdf'), 'LW-1.19');
+  assert.equal(parseNoFromFilename('SP-3__a.pdf'), 'SP-3');
+  assert.equal(parseNoFromFilename('RING-4.2__a.pdf'), 'RING-4.2');
+  // 文件名解析大小写不敏感（历史 .PDF 也接受）；我们生成的编号始终大写，
+  // 解析出的小写编号在库里查不到，退化为孤儿文件即可，不会误并入别的条目。
+  assert.equal(parseNoFromFilename('lw-1.19__a.pdf'), 'lw-1.19');
+});
+
 test('buildRelPath 与 parseNoFromFilename 互为反函数（编号可逆）', () => {
-  for (const no of ['1.1', '7.2', '12.10']) {
+  for (const no of ['1.1', '7.2', '12.10', 'LW-1.19', 'SP-3', 'RING-4.2']) {
     const p = buildRelPath({ no, title: 'Some Paper Title' });
     assert.equal(parseNoFromFilename(p), no);
   }

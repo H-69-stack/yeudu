@@ -3,25 +3,37 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>阅读 · Agent 工作流文献管理系统</title>
+    <title>阅读 · 文献工作台</title>
     <link rel="stylesheet" href="assets/app.css" />
-    <link rel="stylesheet" href="assets/reader.css" />
+    <link rel="stylesheet" href="assets/reader.css?v=20261108-autohide" />
     <link rel="stylesheet" href="assets/vendor/md/github.min.css" />
+    <!-- 工具条默认收起（鼠标移到窗口顶部才滑出）：首帧前就把类贴上，
+         否则会先看到一整条工具条再"啪"地收起来。reader.js 里 setAutoMode() 会再对齐一次。 -->
+    <script>
+      try {
+        if (localStorage.getItem('agentlit.toolbarAuto') !== 'off') {
+          document.documentElement.classList.add('toolbar-autohide', 'toolbar-hidden');
+        }
+      } catch (e) {}
+    </script>
   </head>
   <body class="reader-body">
     <header class="topbar">
+      <a class="brand" href="index.html" data-keep-lib>文献工作台<span class="brand-sub">Agent 工作流 · 多库集成</span></a>
       <nav class="crumbs" aria-label="位置">
-        <a href="index.html">总览</a>
+        <a href="index.html" data-keep-lib>总览</a>
         <span class="sep">/</span>
         <a href="#" id="crumbWork">文献详情</a>
         <span class="sep">/</span>
         <span class="cur" id="docCrumb">阅读</span>
       </nav>
-      <span class="brand" id="docTitle">阅读</span>
+      <span class="doc-title" id="docTitle">阅读</span>
       <span class="hint" id="docMeta"></span>
       <nav class="topnav">
-        <a href="index.html">总览</a>
-        <a href="settings.html">设置</a>
+        <a href="index.html" data-keep-lib>总览</a>
+        <a href="research.html">研究中心</a>
+        <a href="papers.html">论文库</a>
+        <a href="settings.html" data-keep-lib>设置</a>
       </nav>
     </header>
 
@@ -33,17 +45,45 @@
         <option value="en">English</option>
         <option value="ja">日本語</option>
       </select>
-      <button id="btnTranslate" class="primary">全文翻译</button>
+      <button id="btnTranslate" class="primary" title="从当前页开始，全文按页增量翻译">全文翻译</button>
+      <button id="btnTranslatePage" title="只翻当前页和下一页：先看到正在读的这一页，不用等全文">译本页</button>
       <button id="btnContinue">继续翻译</button>
+      <button id="btnRetryFailed" class="ghost" title="清掉「永久不译」记录后重跑：上次被判质量不合格的段落会再试一次">重试失败段</button>
       <button id="btnRefine" class="ghost" title="用大模型复核每个段落的真实角色与层级（标题/正文/图注/引用…），让排版更贴近原文">AI 精排</button>
       <button id="btnRefineCancel" hidden>取消精排</button>
       <button id="btnCancel" hidden>取消</button>
       <span class="sep"></span>
-      <div class="seg" role="group" aria-label="显示模式">
-        <label class="seg-item"><input type="radio" name="mode" value="dual" checked /><span>对照</span></label>
-        <label class="seg-item"><input type="radio" name="mode" value="dst" /><span>仅译文</span></label>
-      </div>
+      <button
+        type="button"
+        id="btnFullscreen"
+        class="ghost icon-only"
+        title="全屏阅读（Esc 退出）"
+        aria-pressed="false"
+      >
+        ⛶
+      </button>
+      <button
+        type="button"
+        id="btnAutoHide"
+        class="ghost icon-only"
+        title="工具条自动隐藏（H 切换；开着时鼠标移到窗口顶部才出现）"
+        aria-pressed="true"
+      >⇪</button>
       <span class="spacer"></span>
+      <span class="zoom-group" role="group" aria-label="译文页面缩放">
+        <button type="button" id="dstZoomOut" class="ghost icon-only" title="缩小译文页面（-）">−</button>
+        <button type="button" id="dstZoomReset" class="ghost zoom-label" title="恢复 100%（0）">100%</button>
+        <button type="button" id="dstZoomIn" class="ghost icon-only" title="放大译文页面（+）">＋</button>
+      </span>
+      <select id="themeSel" class="toolbar-select" title="背景配色（T 循环切换）">
+        <option value="paper">纸白</option>
+        <option value="sepia">米黄</option>
+        <option value="green">护眼</option>
+        <option value="dim">夜间</option>
+      </select>
+      <button type="button" id="btnPdfTheme" class="ghost icon-only" title="原文跟随主题（U）" aria-pressed="true">◐</button>
+      <button type="button" id="btnKeys" class="ghost icon-only" title="快捷键说明（Shift+/）">⌨</button>
+      <button type="button" id="btnPdfToggle" class="ghost icon-only" title="隐藏左侧原文，译文铺满（P）" aria-pressed="false">▥</button>
       <span class="hint" id="progressLine">—</span>
       <a class="btn" id="btnExport" href="#">导出双语 Markdown</a>
       <a class="btn" id="btnRaw" href="#" target="_blank" rel="noreferrer">在新标签打开 PDF</a>
@@ -91,33 +131,68 @@
     <button class="chat-toggle" id="chatToggle" aria-expanded="false" title="展开 / 收起 对话 Agent（右侧抽屉）">对话</button>
     <aside class="chat-drawer" id="chatDrawer" aria-hidden="true">
       <div class="chat-resizer" id="chatResizer" role="separator" aria-orientation="vertical" tabindex="0" title="拖动调节对话栏宽度（←/→ 微调）"></div>
-      <div class="chat-head">
-        <span class="chat-title">对话 Agent</span>
-        <button type="button" class="chat-close" id="chatClose" aria-label="收起对话">×</button>
-      </div>
-      <div class="chat-toolbar">
-        <select id="chatSelect"><option value="">（新会话）</option></select>
-        <button type="button" id="btnNewChat" class="icon-btn" title="新建会话">＋</button>
-        <button type="button" id="btnAskSelection" class="icon-btn" title="先在高亮原文里选中文字，再点这里针对该段提问">⤷</button>
-      </div>
-      <div id="chatMsgs" class="chat-msgs"></div>
-      <div class="chat-quick" id="chatQuick" aria-label="快捷提问">
-        <button type="button" data-q="请用 3 条要点总结这篇文献的核心贡献与创新点。">总结核心贡献</button>
-        <button type="button" data-q="本文用了什么研究方法 / 模型 / 实验设置？">研究方法</button>
-        <button type="button" data-q="本文的局限与未来工作方向是什么？">局限与展望</button>
-        <button type="button" data-q="请解释我选中的这段话，并说明它在全文中的作用。">解释选段</button>
-      </div>
-      <div class="chat-input">
-        <div class="chat-pending" id="chatPending" hidden></div>
-        <textarea id="chatText" rows="2" placeholder="围绕这篇文献提问，或上传图片/文件给模型看（Ctrl+Enter 发送）"></textarea>
-        <div class="chat-input-row">
-          <button type="button" id="btnAttach" class="ghost" title="上传图片 / 文件（最多 4 个）：模型可看图，工具产图可下载">📎</button>
-          <input type="file" id="chatFile" accept="image/*,.pdf,.txt,.md" multiple hidden />
-          <button type="button" id="btnStop" class="ghost" disabled>停止</button>
-          <button type="button" id="btnSend" class="primary">发送</button>
+      <!-- 全屏工作台的左侧会话栏；抽屉模式隐藏，保持阅读器紧凑 -->
+      <aside class="chat-rail" id="chatRail" aria-label="会话导航">
+        <div class="rail-brand"><span class="rail-mark">◈</span><span>DeepSeek Harness</span></div>
+        <button type="button" class="rail-new" id="railNewChat">＋ 新建对话</button>
+        <input class="rail-search" id="railSearch" type="search" placeholder="搜索会话" aria-label="搜索会话" />
+        <div class="rail-label">当前文献</div>
+        <div class="rail-work" id="railWork">当前文献</div>
+        <div class="rail-label rail-chats-label">会话</div>
+        <div class="rail-chats" id="railChats"></div>
+        <div class="rail-foot"><span class="rail-dot" aria-hidden="true"></span><span id="railModel">deepseek-chat</span></div>
+      </aside>
+      <div class="chat-shell">
+        <header class="chat-head">
+          <div class="chat-head-copy">
+            <div class="chat-eyebrow">DeepSeek Harness · 文献助手</div>
+            <div class="chat-title-row">
+              <span class="chat-status-dot" aria-hidden="true"></span>
+              <span class="chat-title" id="chatTitle">新对话</span>
+            </div>
+          </div>
+          <div class="chat-head-actions">
+            <button type="button" class="chat-icon" id="btnChatExpand" aria-label="全屏对话" title="全屏对话">⤢</button>
+            <button type="button" class="chat-icon" id="chatClose" aria-label="收起对话" title="收起对话">×</button>
+          </div>
+        </header>
+        <div class="chat-toolbar">
+          <select id="chatSelect" aria-label="选择会话"><option value="">（新会话）</option></select>
+          <button type="button" id="btnNewChat" class="chat-icon" title="新建会话" aria-label="新建会话">＋</button>
+          <button type="button" id="btnAskSelection" class="chat-icon" title="先在高亮原文里选中文字，再点这里针对该段提问" aria-label="针对选中段落提问">⤷</button>
+        </div>
+        <!-- 当前任务清单（todo_write 的实时状态；历史加载时由最后一条 todo details 重建） -->
+        <div id="chatTodo" class="chat-todo" hidden></div>
+        <div id="chatMsgs" class="chat-msgs"></div>
+        <div class="chat-quick" id="chatQuick" aria-label="快捷提问">
+          <button type="button" data-q="请用 3 条要点总结这篇文献的核心贡献与创新点。">总结核心贡献</button>
+          <button type="button" data-q="本文用了什么研究方法 / 模型 / 实验设置？">研究方法</button>
+          <button type="button" data-q="本文的局限与未来工作方向是什么？">局限与展望</button>
+          <button type="button" data-q="请解释我选中的这段话，并说明它在全文中的作用。">解释选段</button>
+        </div>
+        <div class="chat-input">
+          <div class="chat-pending" id="chatPending" hidden></div>
+          <div class="chat-composer">
+            <textarea id="chatText" rows="1" placeholder="给文献助手发消息…" aria-label="消息输入"></textarea>
+            <div class="chat-composer-bar">
+              <div class="chat-composer-left">
+                <button type="button" id="btnAttach" class="chat-icon" title="上传图片 / 文件（最多 4 个）：模型可看图，工具产图可下载" aria-label="上传附件">＋</button>
+                <input type="file" id="chatFile" accept="image/*,.pdf,.txt,.md" multiple hidden />
+                <span class="chat-chip chat-model" id="chatModel" title="当前模型">deepseek-chat</span>
+                <span class="chat-chip chat-context" id="chatContext" hidden></span>
+              </div>
+              <div class="chat-composer-right">
+                <button type="button" id="btnStop" class="chat-stop" disabled title="停止生成" aria-label="停止生成">■</button>
+                <button type="button" id="btnSend" class="chat-send" aria-label="发送">↑</button>
+              </div>
+            </div>
+          </div>
+          <div class="chat-hint" id="chatHint">
+            <span>回答只依据检索到的原文/译文段落；没有引用时会在回答下标注「未引用原文段落」。</span>
+            <span class="chat-keys">Enter 发送 · Shift+Enter 换行 · Esc Esc 停止</span>
+          </div>
         </div>
       </div>
-      <div class="hint" id="chatHint">回答只依据检索到的原文/译文段落；没有引用时会在回答下标注「未引用原文段落」。</div>
     </aside>
 
     <!-- Markdown 渲染三件套（UMD，零构建，挂在 window 上供 chat.js 使用）：
@@ -125,6 +200,6 @@
     <script src="assets/vendor/md/marked.min.js"></script>
     <script src="assets/vendor/md/purify.min.js"></script>
     <script src="assets/vendor/md/highlight.min.js"></script>
-    <script type="module" src="assets/reader.js"></script>
+    <script type="module" src="assets/reader.js?v=20261108-autohide"></script>
   </body>
 </html>

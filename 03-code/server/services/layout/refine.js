@@ -232,12 +232,19 @@ function applyItems(blocks, items) {
  */
 function resolveLayoutChannel(opts = {}) {
   const translateEngine = config.translate.engine || 'deepseek';
-  let engineId = opts.engine || config.translate.refineEngine || translateEngine;
+  const refineEngine = config.translate.refineEngine || translateEngine;
+  let engineId = opts.engine || refineEngine;
+  let fellBack = false;
   if (engineId !== translateEngine && !hasKey(engineId)) {
     log.warn('layout.refine.engine_fallback', { wanted: engineId, use: translateEngine, reason: 'refine engine has no apiKey' });
     engineId = translateEngine;
+    fellBack = true;
   }
-  const model = opts.model || resolveModel(engineId);
+  // refineModel 属于「精排引擎」：只有真正用精排引擎时才套用。
+  // ① 回退到翻译引擎时必须丢掉；② 显式传了别的引擎（如阅读器把翻译引擎带过来）也要丢掉，
+  // 否则会把 GLM-5.3-Flash 这类模型名发给 deepseek，直接 400 model not found。
+  const useRefineModel = !fellBack && engineId === refineEngine;
+  const model = opts.model || (useRefineModel ? config.translate.refineModel : '') || resolveModel(engineId);
   return { provider: engineId, model };
 }
 
@@ -265,14 +272,27 @@ async function refinePage(segments, opts) {
     }
     let reply = '';
     try {
-      const out = await openaiChat({
+      // 思考型模型（如 GLM-5.3-Flash）会先花几百 token 推理，再输出 JSON；
+      // 预算太小会在 items 中途被截断（finish_reason=length），parseReply 直接判失败。
+      const params = {
         provider: opts.provider,
         model: opts.model,
         messages: [{ role: 'user', content: buildPrompt(payload) }],
         temperature: 0.2,
-        maxTokens: Math.max(800, ids.length * 30),
         signal: opts.signal,
-      });
+      };
+      const maxTokens = Math.min(8000, Math.max(2000, ids.length * 80));
+      let out = await openaiChat({ ...params, maxTokens });
+      if (out.finishReason === 'length' && !(opts.signal && opts.signal.aborted)) {
+        const retryTokens = Math.min(8000, maxTokens * 2);
+        log.warn('layout.refine.truncated_retry', {
+          page: (opts.pageIndex || 0) + 1,
+          blocks: ids.length,
+          maxTokens,
+          retryTokens,
+        });
+        out = await openaiChat({ ...params, maxTokens: retryTokens });
+      }
       reply = out.text;
     } catch (e) {
       if (opts.signal && opts.signal.aborted) throw e;

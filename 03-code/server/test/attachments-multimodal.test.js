@@ -10,8 +10,12 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { config, loadConfig } from '../config.js';
-import { openDb, get } from '../db.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { config, loadConfig, ensureDirs } from '../config.js';
+import { openDb, get, run } from '../db.js';
+import { migrate } from '../migrate.js';
 import { createChat, insertUserMessage, listMessages } from '../services/chat/session.js';
 import {
   saveFile,
@@ -31,7 +35,23 @@ const TINY_PNG = Buffer.from(
 const PDF_BYTES = Buffer.from('%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF', 'latin1');
 const TEXT_BYTES = Buffer.from('hello world\nthis is plain text\n', 'utf8');
 
+// 一律用临时库：本文件曾有 openDb('data/app.db') 硬编码，跑测试会往真实文库写垃圾。
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'agentlit-attach-'));
+process.env.AGENTLIT_DB = path.join(TMP, 'app.db');
+process.env.AGENTLIT_DOWNLOAD_DIR = path.join(TMP, 'pdfs');
+
 loadConfig();
+ensureDirs();
+openDb(config.server.dbPath);
+migrate();
+{
+  const now = Date.now();
+  run(
+    `INSERT INTO works (no, section_no, section, title, library_key, display_no, sort_no, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ['1.1', 1, '1 测试专题', '测试条目：附件落库', 'agentwf', '1.1', 1.00001, now, now],
+  );
+}
 
 test('attachmentIdOf：默认 img_ 前缀、可指定 file_ 前缀、内容寻址稳定', () => {
   const fileId = attachmentIdOf(TINY_PNG, 'file');
@@ -118,7 +138,6 @@ test('resolveUserAttachments：上传图片 → 进模型字节 + 落库引用�
 });
 
 test('集成：用户附件随 user 消息落库并可回读（insertUserMessage → listMessages）', () => {
-  openDb('data/app.db');
   const work = get('SELECT * FROM works LIMIT 1');
   if (!work) {
     console.warn('跳过：works 表无数据，无法建会话');

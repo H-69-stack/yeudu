@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>研究中心 · 文献工作台</title>
+    <link rel="stylesheet" href="assets/app.css" />
+    <link rel="stylesheet" href="assets/research.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="index.html">文献工作台<span class="brand-sub">研究中心 · 锚点与进展</span></a>
+      <span class="hint" id="statLine">加载中…</span>
+      <nav>
+        <a href="index.html">总览</a>
+        <a href="research.html" class="active">研究中心</a>
+        <a href="papers.html">论文库</a>
+        <a href="settings.html">设置</a>
+      </nav>
+    </header>
+
+    <main class="research-main">
+      <header class="hero">
+        <h1>研究中心</h1>
+        <p class="lead">
+          一个研究中心 = 一个锚点（一套系统 / 一篇中心论文，或两者）+ 围绕它要写的文献 + 论文里的研究主张 + 实验与文档。
+          文献仍是文献库那一份，这里只是「为什么读它、它支撑哪条主张」。
+        </p>
+        <div class="stats" id="stats"></div>
+      </header>
+
+      <div class="research-cards" id="cards"></div>
+
+      <div class="empty" id="empty" hidden>
+        <div class="empty-title">还没有研究中心</div>
+        <div>到 <a href="papers.html">论文库</a> 新建分组，在「编辑分组」里填系统路径或中心论文，它就变成研究中心。</div>
+      </div>
+    </main>
+
+    <script type="module" src="assets/research.js"></script>
+  </body>
+</html>

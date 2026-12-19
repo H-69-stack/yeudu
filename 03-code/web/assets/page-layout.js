@@ -8,13 +8,10 @@
  *   top   = (pageHeight - y1) * k
  *   width = (x1 - x0) * k
  *
- * 排版策略（简单分层，不做完整约束求解）：
- *   1. 先按 bbox 绝对定位，字号 = 正文基准字号 × ratio × k（正文基准按页宽估算）；
- *   2. 插入后统一测量每段实际高度（译文比原文长时会向下撑开）；
- *   3. 自上而下放置：若与已放置段落「水平、垂直都相交」（同栏才相交），
- *      就把它推到相交段落底边之下，反复直到不再相交。
- *   这样双栏不会串行（两栏 x 区间不重叠，互不推挤），同一 bbox 的多段会按 ord
- *   顺序垂直堆叠，页脚/脚注被上方长段落推下去也不会叠字。
+ * 排版策略（仅译文，对照模式已删除）：
+ *   1. 先按 bbox 算出每段的横向位置与栏宽，字号 = 正文基准字号 × ratio × k（基准按页宽估算）；
+ *   2. 段落按原文 bbox 钉回原位置（双栏仍是双栏、图注仍贴在图下）；
+ *   3. 中文比英文长，按可用高度先缩字号（最低 0.62 倍），仍放不下才裁切、hover 展开。
  *
  * 降级：单段 bbox 非法 → 排到本页末尾的线性区；整页没有有效 bbox → 由
  * TranslatePanel 退回原来的线性列表。viewer 未就绪时按 API 的 aspect（或 A4）
@@ -71,7 +68,10 @@ export function renderDst(dstEl, para, opts = {}) {
     para.isLabel ||
     para.role === 'header' ||
     para.role === 'footer' ||
-    para.role === 'page-number';
+    para.role === 'page-number' ||
+    para.role === 'reference' ||
+    para.role === 'table' ||
+    para.role === 'figure';
   if (untranslatedByDesign) {
     // 即便库里还留着历史译文（早期版本翻过页眉，出现 `18 SEEE JOURNAL…` 这类半成品），
     // 也一律显示原文：这类段落在服务端已经不送翻，显示旧译文只会更乱。
@@ -212,7 +212,7 @@ function rowInfo(rec, records) {
 }
 
 /**
- * 是否需要单独排一行原文（对照模式）。公式 / 图内标注 / 页眉页脚页码本来就不送翻，
+ * 是否需要保留原文节点（恒为仅译文，靠 CSS 隐藏）。公式 / 图内标注 / 页眉页脚页码本来就不送翻，
  * .dst 里已经是原文；版式页里「尚未翻译」也用原文占位，再排 .src 只会显示两遍。
  */
 function srcVisible(para, role, layout) {
@@ -296,18 +296,25 @@ export class SheetPage {
    * @param {{mode?:'dual'|'dst', getPageSize?:()=>{width:number,height:number}|null,
    *          onPick?:(para:Object)=>void, onResize?:()=>void,
    *          figures?:Array<[number,number,number,number]>,
+   *          zoom?:number,
    *          onRenderFigure?:(pageNo:number, box:number[], canvas:HTMLCanvasElement,
-   *                           opts:{scale:number})=>Promise<boolean>}} opts
+   *                           opts:{scale:number})=>Promise<boolean>,
+   *          onRenderMathRegions?:(pageNo:number, items:Array<{box:number[],canvas:HTMLCanvasElement}>,
+   *                                opts:{scale:number})=>Promise<boolean>}} opts
    */
   constructor(page, opts = {}) {
     this.page = page;
-    this.mode = opts.mode || 'dual';
+    this.mode = 'dst'; // 恒为 dst（对照模式已删除）
     this.getPageSize = opts.getPageSize || (() => null);
     this.onPick = opts.onPick || (() => {});
     this.onResize = opts.onResize || null;
     this.onRenderFigure = opts.onRenderFigure || null;
+    this.onRenderMathRegions = opts.onRenderMathRegions || null;
     this.figures = figuresOf(opts.figures);
+    // 页面整体缩放（纸张宽度与字号同比例放大/缩小）；由 TranslatePanel.setDstZoom 下发
+    this.zoom = Number(opts.zoom) > 0 ? Number(opts.zoom) : 1;
     this.figureEls = [];
+    this.mathEls = [];
     this.skipped = 0;
     this._figTimer = 0;
     this._lastK = 0;
@@ -318,7 +325,7 @@ export class SheetPage {
     const el = document.createElement('div');
     el.className = 'dst-page page-layout';
     el.dataset.page = String(page.pageNo);
-    if (this.mode === 'dst') el.classList.add('dst-only');
+    el.classList.add('dst-only');
     this.el = el;
 
     const title = document.createElement('div');
@@ -367,6 +374,15 @@ export class SheetPage {
       rec.bbox = box;
       sheet.append(rec.el);
       this.items.push(rec);
+      // 公式段：文字不排（排版器没有 LaTeX 能力，拆成文字只会更碎），
+      // 改为按 bbox 把 PDF 原区域画成 canvas —— 公式保持原样、还能看清符号。
+      if (para.isMath) {
+        const canvas = document.createElement('canvas');
+        canvas.className = 'page-math';
+        canvas.setAttribute('aria-hidden', 'true');
+        sheet.append(canvas);
+        this.mathEls.push({ rec, box, canvas, k: 0, rendered: false, rendering: false, token: 0 });
+      }
     }
 
     if (orphans.length && this.items.length) {
@@ -393,10 +409,26 @@ export class SheetPage {
     }
   }
 
-  setMode(mode) {
-    this.mode = mode;
-    this.el.classList.toggle('dst-only', mode === 'dst');
+  /** 兼容接口：对照模式已删除，无论传什么都恒为「仅译文」。 */
+  setMode() {
+    this.mode = 'dst';
+    this.el.classList.add('dst-only');
     this.relayout();
+  }
+
+  /** 译文页面整体缩放（0.7~1.8）：同时放大纸面尺寸与字号，必要时由 #dstList 横向滚动 */
+  setZoom(z) {
+    const v = Number(z);
+    if (!Number.isFinite(v)) return;
+    const next = Math.min(1.8, Math.max(0.7, v));
+    if (Math.abs(next - this.zoom) < 0.001) return;
+    this.zoom = next;
+    this.relayout();
+  }
+
+  /** 当前缩放值（只读查询；改缩放请用 setZoom） */
+  getZoom() {
+    return this.zoom;
   }
 
   setActive(segmentId) {
@@ -428,16 +460,23 @@ export class SheetPage {
     const size = this.getPageSize() || { width: 612, height: 792 };
     const pageW = Number(size.width) > 50 ? Number(size.width) : 612;
     const pageH = Number(size.height) > 50 ? Number(size.height) : 792;
-    const k = wrapW / pageW;
+    // zoom > 1 时纸面按比例超出容器宽度，由外层 .dst-pane 的 overflow:auto 提供横向滚动；
+    // 字号在下面用同一个 k 计算，所以放大纸面同时字号也等比变大（版面比例不变）。
+    // 专注模式（隐藏左侧原文）下容器会变宽到整屏；此时不无脑铺满，纸面最宽 820px，
+    // 否则 595pt 的纸在 1600px 容器里会被放大到 2.6 倍、字号大得没法看，行长也失控。
+    const MAX_SHEET_W = 820;
+    const fitW = Math.min(wrapW, MAX_SHEET_W);
+    const k = (fitW / pageW) * this.zoom;
     this._lastWidth = wrapW;
 
     const scale = this._fontScale();
     const basePt = bodyFontPt(pageW);
     const sheetH = Math.max(1, Math.floor(pageH * k));
-    this.sheet.style.width = `${wrapW}px`;
+    this.sheet.style.width = `${Math.round(pageW * k)}px`;
     this.sheet.style.height = `${sheetH}px`;
     this._lastK = k;
     this._layoutFigures(k, pageW, pageH);
+    this._layoutMath(k, pageW, pageH);
 
     // 先写样式（统一批处理），再统一测量，避免「写→读→写」触发 N 次强制重排
     const plan = columnPlan(this.items, pageW);
@@ -530,168 +569,65 @@ export class SheetPage {
       }
     }
 
-    // ── 排版：按栏「顺排」+ 整页按需缩字号 ──────────────────────────────
-    // 不把每段钉死在原 bbox 的 y 上：中文比英文长 1.3–1.8 倍，钉死一定溢出，
-    // 一路下推会在纸面底部堆出大片空白、页面被撑到两倍高（这正是用户看到的毛病）。
-    // 现在保留原来的一切横向信息（栏宽、缩进、对齐、字号层级、图区占位），
-    // 只是让同一栏里的段落按阅读顺序往下排；整页放不下就整页等比缩字号。
-    for (const rec of this.items) rec.fsBase = parseFloat(rec.el.style.fontSize) || MIN_FONT_PX;
+    // ── 仅译文模式：按原文 bbox 钉位 ───────────────────────────────────
+    // 只显示译文时不存在「中英两份文字抢地方」的问题，钉回原位置才能和左侧原文逐段对齐
+    // （用户要的是「翻译后的排版与原文保持一致」：双栏还是双栏、图注还在图下面）。
+    // 中文比英文长 1.3–1.8 倍，钉死在原段落高度上会溢出，所以先按可用高度缩字号（最低 0.62 倍），
+    // 缩到位还放不下才按原段落高度裁切，鼠标移上去整段展开（见 reader.css 的 .dst-para.pinned）。
+    this._layoutPinned(k, pageW, pageH, sheetH);
 
-    // 每段属于哪一栏：与上面算宽度时用的是同一套规则
+  }
+
+  /**
+   * 仅译文模式的「钉位」排版。
+   * 每段回到它在原文里的位置与栏宽；高度不够时先缩字号，再裁切（hover 展开）。
+   * 这样「仅译文」看到的版面和左边原 PDF 是同一张版：双栏仍是双栏，图注仍贴在图下。
+   */
+  _layoutPinned(k, pageW, pageH, sheetH) {
+    let bottomAll = sheetH;
     for (const rec of this.items) {
-      const cx = (rec.bbox[0] + rec.bbox[2]) / 2;
-      let band = plan.two ? (cx < plan.cols[1].left ? plan.cols[0] : plan.cols[1]) : plan.full;
-      if (isFullWidth(rec)) band = plan.full;
-      rec.bandKey = !plan.two ? 'f' : band === plan.cols[0] ? 'l' : band === plan.cols[1] ? 'r' : 'f';
-    }
+      const [, y0, , y1] = rec.bbox;
+      const topPdf = Math.max(0, Math.min(y1, pageH));
+      const botPdf = Math.max(0, Math.min(y0, pageH));
+      // PDF 坐标 y 向上：段落上边界 y1 对应纸上的 (pageH - y1)
+      const top = Math.max(0, (pageH - topPdf) * k);
+      const boxH = Math.max(1, (topPdf - botPdf) * k);
+      const el = rec.el;
+      el.classList.add('pinned');
+      el.style.top = `${top.toFixed(1)}px`;
+      el.style.maxHeight = 'none';
+      el.style.overflow = 'visible';
+      el.classList.remove('clipped');
 
-    const marginY = Math.max(3, 0.016 * sheetH);
-    const pageBottom = sheetH - marginY * 0.6;
-    const obstacles = [];
-    for (const fig of this.figureEls) {
-      const [x0, y0, x1, y1] = this._insetBox(fig.box);
-      obstacles.push({
-        left: Math.max(0, x0) * k,
-        right: Math.min(pageW, x1) * k,
-        top: Math.max(0, (pageH - Math.min(y1, pageH)) * k),
-        bottom: Math.max(0, (pageH - Math.max(y0, 0)) * k),
-      });
-    }
-
-    const bands = { l: [], r: [], f: [] };
-    for (const rec of this.items) {
-      // 页眉/页脚这种页边元素留在原位，不参与顺排，免得被排到正文中间
-      rec.anchor = rec.role === 'header';
-      rec.heading = rec.role === 'section' || rec.role === 'title' || rec.tier === 'h1' || rec.tier === 'h2';
-      bands[rec.bandKey].push(rec);
-    }
-    for (const key of ['l', 'r', 'f']) {
-      bands[key].sort((a, b) => a.top0 - b.top0 || (Number(a.para.ord) || 0) - (Number(b.para.ord) || 0));
-    }
-
-    // 图区是障碍物：正文不能压到插图上（插图是 PDF 原图，压上去就糊了）
-    const bump = (y, rec) => {
-      let cur = y;
-      for (let guard = 0; guard < 8; guard += 1) {
-        let next = -1;
-        for (const o of obstacles) {
-          if (rec.left >= o.right - 1 || rec.left + rec.width <= o.left + 1) continue;
-          if (cur >= o.bottom - 1 || cur + rec.height <= o.top + 1) continue;
-          if (o.bottom > next) next = o.bottom;
-        }
-        if (next < 0) return cur;
-        cur = next + 1.5;
+      const node = rec.dst || el;
+      let fs = rec.fs;
+      // 先缩字号（只缩不放大，最低 0.62 倍）：中文比英文长，原段落高度常常装不下
+      for (let i = 0; i < 4; i += 1) {
+        const need = node.getBoundingClientRect().height;
+        if (need <= boxH + 1.5 || fs <= MIN_FONT_PX + 0.01) break;
+        const fit = Math.max(0.62, boxH / need);
+        if (fit > 0.985) break;
+        fs = Math.max(MIN_FONT_PX, fs * fit);
+        el.style.fontSize = `${fs.toFixed(1)}px`;
       }
-      return cur;
-    };
-
-    // 整页宽的块（大标题、双栏下面那种整幅正文）把页切成若干「横段」；
-    // 每段里左右两栏各自顺排，段末再把整幅块接在较矮的那一栏之后。
-    const wideItems = bands.f.filter((r) => !r.anchor);
-    const segIndex = (rec) => {
-      let s = 0;
-      for (let i = 0; i < wideItems.length; i += 1) if (rec.top0 >= wideItems[i].top0 - 0.5) s = i + 1;
-      return s;
-    };
-    const colSegs = new Map();
-    for (const key of ['l', 'r']) {
-      for (const rec of bands[key]) {
-        const id = `${key}#${segIndex(rec)}`;
-        if (!colSegs.has(id)) colSegs.set(id, []);
-        colSegs.get(id).push(rec);
+      rec.fs = fs;
+      const finalH = node.getBoundingClientRect().height;
+      if (finalH > boxH + 1.5) {
+        // 缩到下限还放不下：按原段落高度裁掉，hover 展开整段（不挤压下面的段落）
+        el.style.maxHeight = `${boxH.toFixed(1)}px`;
+        el.style.overflow = 'hidden';
+        el.classList.add('clipped');
+        const full = String(rec.para.dst || rec.para.text || '').trim();
+        if (rec.dst && full && !rec.dst.title) rec.dst.title = full.slice(0, 600);
+      } else {
+        el.style.maxHeight = `${Math.max(1, finalH + 1).toFixed(1)}px`;
       }
+      bottomAll = Math.max(bottomAll, top + Math.min(boxH, Math.max(1, finalH)));
     }
-
-    // 仅译文模式可以缩到 0.72 倍把整页塞满；对照模式要放两份文字，只轻度收缩
-    const minScale = this.mode === 'dst' ? 0.8 : 0.9;
-    // 已落位的矩形（图区 + 已排的段落）。段落之间也做「相交就下推」，
-    // 否则两栏各自从同一 cursor 起排时，长的那一栏会压到短的一栏刚放下的整幅块上。
-    let placed = [];
-    const rectOf = (rec, y) => ({ left: rec.left, right: rec.left + rec.width, top: y, bottom: y + rec.height });
-    const hitRect = (a, b) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
-    const bumpAny = (y, rec) => {
-      let t = y;
-      for (let i = 0; i < 60; i += 1) {
-        const r = rectOf(rec, t);
-        const hit = placed.find((q) => hitRect(r, q));
-        if (!hit) return t;
-        t = hit.bottom + 1.5;
-      }
-      return t;
-    };
-    let scaleTry = 1;
-    let tops = new Map();
-    let bottomAll = pageBottom;
-    for (let attempt = 0; attempt < 6; attempt += 1) {
-      placed = obstacles.slice();
-      for (const rec of this.items) {
-        rec.fs = Math.max(MIN_FONT_PX, rec.fsBase * scaleTry);
-        rec.el.style.fontSize = `${rec.fs.toFixed(1)}px`;
-      }
-      for (const rec of this.items) {
-        rec.height = Math.max(1, rec.el.getBoundingClientRect().height);
-      }
-      tops = new Map();
-      // 页眉是钉在原位的；正文从页眉下面起排，否则会直接压在页眉上（p2 实测重叠就是这么来的）
-      let cursor = marginY;
-      for (const rec of bands.f) {
-        if (!rec.anchor) continue;
-        const y0 = clamp(rec.top0, marginY, Math.max(marginY, pageBottom - rec.height));
-        tops.set(rec, y0);
-        placed.push(rectOf(rec, y0));
-        cursor = Math.max(cursor, y0 + rec.height + 2);
-      }
-      for (let s = 0; s <= wideItems.length; s += 1) {
-        const wide = s > 0 ? wideItems[s - 1] : null;
-        if (wide) {
-          // 整页宽的块尽量留在原位；但别为了"还原原位"把纸撑高——顶到页底就往上收
-          const cap = Math.max(marginY, pageBottom - wide.height);
-          const y = bumpAny(Math.max(cursor, Math.min(wide.top0, cap)), wide);
-          tops.set(wide, y);
-          placed.push(rectOf(wide, y));
-          cursor = Math.max(cursor, y + wide.height);
-        }
-        let segBottom = cursor;
-        for (const key of ['l', 'r']) {
-          const list = colSegs.get(`${key}#${s}`) || [];
-          if (!list.length) continue;
-          let prev = null;
-          for (const rec of list) {
-            const gap = prev == null ? 0 : Math.max(1.5, (rec.heading ? 1.05 : 0.42) * rec.fs);
-            const base = prev == null ? Math.max(cursor, rec.top0) : prev + gap;
-            const y = bumpAny(base, rec);
-            tops.set(rec, y);
-            placed.push(rectOf(rec, y));
-            prev = y + rec.height;
-          }
-          if (prev != null) segBottom = Math.max(segBottom, prev);
-        }
-        cursor = segBottom;
-      }
-      bottomAll = cursor;
-      this.sheet.dataset.fitScale = scaleTry.toFixed(3);
-      this.sheet.dataset.fitNeed = Math.round(bottomAll - marginY) + "/" + Math.round(pageBottom - marginY);
-      if (bottomAll <= pageBottom + 1) break;
-      if (scaleTry <= minScale + 1e-6) break;
-      const room = Math.max(40, pageBottom - marginY);
-      const need = Math.max(1, bottomAll - marginY);
-      scaleTry = Math.max(minScale, scaleTry * clamp(room / need, 0.55, 0.94));
-    }
-
-    for (const rec of this.items) {
-      const t = tops.get(rec);
-      if (t != null) rec.el.style.top = `${t.toFixed(1)}px`;
-    }
-
-    // 兜底：缩到 0.5 倍还放不下才让纸面长高（正常不该发生）
-    const limit = Math.ceil(bottomAll + Math.max(4, 6 * k));
-    if (limit > sheetH + 1) {
-      this.sheet.style.height = `${limit}px`;
-      this.sheet.classList.add('grown');
-    } else {
-      this.sheet.style.height = `${sheetH}px`;
-      this.sheet.classList.remove('grown');
-    }
+    this.sheet.dataset.fitScale = '1.000';
+    this.sheet.dataset.fitNeed = `${Math.round(bottomAll)}/${Math.round(sheetH)}`;
+    this.sheet.style.height = `${sheetH}px`;
+    this.sheet.classList.remove('grown');
   }
 
   _fontScale() {
@@ -731,12 +667,42 @@ export class SheetPage {
     this._scheduleFigures();
   }
 
+  /** 公式段：按 bbox 定位裁剪画布；外扩 1.2pt 防止字形上下沿被裁掉 */
+  _layoutMath(k, pageW, pageH) {
+    if (!this.mathEls.length) return;
+    const pad = 1.2;
+    for (const m of this.mathEls) {
+      const [x0, y0, x1, y1] = m.box;
+      // 先夹到页内，再同时用于 CSS 尺寸和位图裁切，避免两边比例不一致被拉伸
+      const bx0 = Math.max(0, x0 - pad);
+      const bx1 = Math.min(pageW, x1 + pad);
+      const by0 = Math.max(0, y0 - pad);
+      const by1 = Math.min(pageH, y1 + pad);
+      m.padBox = [bx0, by0, bx1, by1];
+      const left = bx0 * k;
+      const right = bx1 * k;
+      // PDF 坐标 y 向上：区域上边界 y1 对应纸上的 (pageH - y1)；
+      // y0 是下边界，所以 canvas 的高度要用 (pageH - y0) - (pageH - y1) = y1 - y0，
+      // 之前写成 y0*k 会让整块画布从页面底部一直拉到公式处，把大段原文压成竖条纹。
+      const top = Math.max(0, (pageH - by1) * k);
+      const bottom = Math.max(top + 1, (pageH - by0) * k);
+      m.canvas.style.left = `${left.toFixed(1)}px`;
+      m.canvas.style.top = `${top.toFixed(1)}px`;
+      m.canvas.style.width = `${Math.max(2, right - left).toFixed(1)}px`;
+      m.canvas.style.height = `${Math.max(2, bottom - top).toFixed(1)}px`;
+      // 原区域还没画出来时保留文字占位，避免出现空白
+      m.rec.el.style.visibility = m.rendered ? 'hidden' : '';
+    }
+    this._scheduleFigures();
+  }
+
   /** 拖动分栏时会连续触发 relayout：合并成一次渲染，避免反复重画 PDF */
   _scheduleFigures() {
-    if (!this.onRenderFigure || this._figTimer) return;
+    if ((!this.onRenderFigure && !this.onRenderMathRegions) || this._figTimer) return;
     this._figTimer = setTimeout(() => {
       this._figTimer = 0;
       this._renderFigures();
+      this._renderMath();
     }, 160);
   }
 
@@ -763,6 +729,69 @@ export class SheetPage {
         })
         .finally(() => {
           fig.rendering = false;
+        });
+    }
+  }
+
+  _renderMath() {
+    const k = Math.round(this._lastK * 1000) / 1000;
+    const batch = [];
+    for (const m of this.mathEls) {
+      if (m.rendering) continue;
+      if (m.rendered && Math.abs(m.k - k) < 0.002) continue;
+      m.k = k;
+      m.rendering = true;
+      m.token += 1;
+      batch.push(m);
+    }
+    if (!batch.length) return;
+
+    const settle = (m, ok) => {
+      m.rendered = ok !== false;
+      // 画成功 → 藏掉文字层（文字是公式碎片，显示出来会与图叠字）
+      m.rec.el.style.visibility = m.rendered ? 'hidden' : '';
+      m.canvas.classList.toggle('math-empty', !m.rendered);
+    };
+    const finish = () => {
+      for (const m of batch) m.rendering = false;
+    };
+
+    // 公式密集的页（第 3 页 72 个单行公式）逐个 renderRegion 会把整页重画几十遍；
+    // 有批量接口时整页只画一次，再按 bbox 裁切。
+    if (this.onRenderMathRegions) {
+      // 用 padBox（含 1.2pt 外扩）才与 canvas 的 CSS 尺寸一致，否则位图会被拉伸
+      const items = batch.map((m) => ({ box: m.padBox || m.box, canvas: m.canvas }));
+      const tokens = batch.map((m) => m.token);
+      Promise.resolve(this.onRenderMathRegions(this.page.pageNo, items, { scale: k }))
+        .then((ok) => {
+          batch.forEach((m, i) => {
+            if (m.token !== tokens[i]) return;
+            settle(m, ok !== false);
+          });
+        })
+        .catch(() => {
+          batch.forEach((m, i) => {
+            if (m.token !== tokens[i]) return;
+            settle(m, false);
+          });
+        })
+        .finally(finish);
+      return;
+    }
+
+    for (const m of batch) {
+      const token = m.token;
+      Promise.resolve(this.onRenderFigure(this.page.pageNo, m.padBox || m.box, m.canvas, { scale: k }))
+        .then((ok) => {
+          if (token !== m.token) return;
+          settle(m, ok);
+        })
+        .catch(() => {
+          if (token !== m.token) return;
+          settle(m, false);
+        })
+        .finally(() => {
+          m.rendering = false;
         });
     }
   }

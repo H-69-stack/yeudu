@@ -29,6 +29,29 @@ export function debounce(fn, ms = 250) {
   };
 }
 
+export function openModal(dialog) {
+  if (!dialog.open) dialog.showModal();
+}
+
+export function closeModal(dialog) {
+  if (dialog.open) dialog.close();
+}
+
+export function bindModalLightDismiss(dialog) {
+  const outside = (event) => {
+    const rect = (dialog.firstElementChild || dialog).getBoundingClientRect();
+    return event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom;
+  };
+  let pressedOutside = false;
+  dialog.addEventListener('pointerdown', (event) => {
+    pressedOutside = outside(event);
+  });
+  dialog.addEventListener('pointerup', (event) => {
+    if (pressedOutside && outside(event)) closeModal(dialog);
+    pressedOutside = false;
+  });
+}
+
 let toastBox = null;
 export function toast(message, kind = 'info', ms = 3200) {
   if (!toastBox) {
@@ -44,7 +67,10 @@ export function toast(message, kind = 'info', ms = 3200) {
 /** 下载状态 → 中文标签 + 徽章样式 */
 export function downloadStatusView(item) {
   const job = item.job || null;
-  if (item.fileState === 'present' && (!job || job.status === 'done')) {
+  const running = item.downloadStatus === 'queued' || item.downloadStatus === 'downloading';
+  // 库里已经有文件，就是「已下载」：历史任务的失败/需人工状态不能盖过事实，
+  // 否则会出现「明明能打开 PDF，列表却标着失败」。
+  if (item.fileState === 'present' && !running) {
     return { label: '已下载', kind: 'ok', percent: 100 };
   }
   if (item.downloadStatus === 'queued') return { label: '排队中', kind: 'wait', percent: 0 };
@@ -57,7 +83,13 @@ export function downloadStatusView(item) {
   if (item.downloadStatus === 'failed') {
     return { label: `失败${job && job.errorCode ? `（${job.errorCode}）` : ''}`, kind: 'err', percent: 0 };
   }
-  if (item.downloadStatus === 'needs_manual') return { label: '需人工', kind: 'warn', percent: 0 };
+  if (item.downloadStatus === 'needs_manual') {
+    if (job && job.errorCode === 'E_PUBLISHER_ONLY') return { label: '浏览器下载', kind: 'warn', percent: 0 };
+    // 站点弹了验证/同意/预览页：不是封禁，浏览器下载一次即可
+    if (job && job.errorCode === 'E_INTERSTITIAL') return { label: '提示页', kind: 'warn', percent: 0 };
+    if (job && job.errorCode === 'E_RATE_LIMITED') return { label: '站点限流', kind: 'warn', percent: 0 };
+    return { label: '需人工', kind: 'warn', percent: 0 };
+  }
   if (item.fileState === 'missing') return { label: '文件丢失', kind: 'err', percent: 0 };
   return { label: '未下载', kind: 'idle', percent: 0 };
 }

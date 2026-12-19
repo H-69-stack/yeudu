@@ -3,22 +3,54 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>设置 · Agent 工作流文献管理系统</title>
+    <title>设置 · 文献工作台</title>
     <link rel="stylesheet" href="assets/app.css" />
   </head>
   <body>
     <header class="topbar">
-      <span class="brand">Agent 工作流文献管理系统</span>
+      <a class="brand" href="index.html">文献工作台<span class="brand-sub">Agent 工作流 · 多库集成</span></a>
       <span class="hint" id="healthLine">加载中…</span>
       <nav>
-        <a href="index.html">总览</a>
-        <a href="settings.html" class="active">设置</a>
+        <a href="index.html" data-keep-lib>总览</a>
+        <a href="research.html" data-keep-lib>研究中心</a>
+        <a href="papers.html" data-keep-lib>论文库</a>
+        <a href="settings.html" class="active" data-keep-lib>设置</a>
       </nav>
     </header>
 
     <div class="layout" style="grid-template-columns: 1fr">
       <main>
-        <div class="panel">
+        <!-- 多库导入：8 个库各一行，可单独预览/导入，也可一次跑全库 -->
+        <div class="panel" id="libraries">
+          <h2>文献库与导入</h2>
+          <div class="row" style="margin-bottom: 10px">
+            <button id="btnPreviewAll">全部库预览</button>
+            <button id="btnImportAll" class="primary">全部库导入</button>
+            <span class="hint" id="libTotalLine">加载中…</span>
+          </div>
+          <div class="table-wrap">
+            <table class="lib-admin" id="libTable">
+              <thead>
+                <tr>
+                  <th style="width: 168px">文献库</th>
+                  <th>CSV 文件</th>
+                  <th style="width: 74px">条数</th>
+                  <th style="width: 74px">PDF</th>
+                  <th style="width: 64px">专题</th>
+                  <th style="width: 132px">最近导入</th>
+                  <th style="width: 150px">操作</th>
+                </tr>
+              </thead>
+              <tbody id="libRows"></tbody>
+            </table>
+          </div>
+          <div class="hint" style="margin-top: 8px">
+            「预览变更」只做 diff 不写盘；「导入」会把 CSV 合并进库（先弹确认）。字段级锁：你在详情页改过的字段不会被覆盖，报告里的「锁定跳过」会列出来。
+          </div>
+          <div id="importReport" hidden></div>
+        </div>
+
+        <div class="panel" style="margin-top: 16px">
           <h2>服务</h2>
           <dl class="kv" id="serverKv"></dl>
           <div class="hint" style="margin-top: 8px">
@@ -31,7 +63,7 @@
           <div class="field">
             <label for="downloadDir">当前目录</label>
             <div class="row">
-              <input id="downloadDir" type="text" style="min-width: 520px" />
+              <input id="downloadDir" type="text" style="flex: 1 1 320px; min-width: 0" />
               <button id="btnSaveDir" class="primary">保存（switch）</button>
               <button id="btnResync">重扫并自愈</button>
             </div>
@@ -43,11 +75,26 @@
         </div>
 
         <div class="panel" style="margin-top: 16px">
+          <h2>站点冷却</h2>
+          <div class="hint">
+            下载器遇到 429 / 明确的「下载额度/次数」文案时，会暂停自动访问该站约 30 分钟。
+            如果只是站点弹了验证页/同意页，系统不会记为冷却（那种情况会提示用浏览器下载）。
+            确认站点其实没封、想立刻重试时，点下面按钮清掉冷却。
+          </div>
+          <div class="row" style="margin-top: 8px">
+            <button id="btnResetHosts">重置全部站点冷却</button>
+            <button id="btnRefreshHosts">刷新列表</button>
+          </div>
+          <div id="hostCooldowns" class="hint" style="margin-top: 8px">（当前没有冷却中的站点）</div>
+        </div>
+
+        <div class="panel" style="margin-top: 16px">
           <h2>引擎分工（翻译 / AI 精排）</h2>
           <div class="field">
             <label for="translateEngine">翻译引擎（正文翻译）</label>
             <select id="translateEngine">
               <option value="qwen">通义千问（qwen，便宜量大）</option>
+              <option value="tongji">同济大学（学校网关）</option>
               <option value="deepseek">DeepSeek</option>
               <option value="openai">OpenAI</option>
               <option value="gemini">Gemini</option>
@@ -59,15 +106,20 @@
             <select id="refineEngine">
               <option value="deepseek">DeepSeek</option>
               <option value="qwen">通义千问（qwen）</option>
+              <option value="tongji">同济大学（学校网关）</option>
               <option value="openai">OpenAI</option>
               <option value="gemini">Gemini</option>
               <option value="claude">Claude</option>
               <option value="">跟随翻译引擎</option>
             </select>
           </div>
+          <div class="field">
+            <label for="refineModel">精排模型（可选）</label>
+            <input id="refineModel" type="text" placeholder="留空 = 用精排引擎的 model；例：GLM-5.3-Flash" />
+          </div>
           <div class="row">
             <button id="btnSaveEngines" class="primary">保存分工</button>
-            <span class="hint">翻译走便宜的引擎跑量，精排走判断更稳的引擎复核标题/公式/页眉页脚等角色。精排引擎未配密钥时会自动回退到翻译引擎。</span>
+            <span class="hint">翻译走便宜的引擎跑量，精排走判断更稳的引擎复核标题/公式/页眉页脚等角色。精排引擎未配密钥时会自动回退到翻译引擎；精排模型留空则与翻译共用同一个 model。</span>
           </div>
         </div>
 
@@ -80,6 +132,7 @@
                 <option value="">— 预设 —</option>
                 <option value="qwen">qwen（千问）</option>
                 <option value="deepseek">deepseek</option>
+                <option value="tongji">tongji（同济大学）</option>
                 <option value="openai">openai</option>
               </select>
               <input id="provider" type="text" value="deepseek" />
@@ -112,13 +165,25 @@
         </div>
 
         <div class="panel" style="margin-top: 16px">
-          <h2>导入（CSV → works）</h2>
-          <div class="row">
-            <button id="btnDryRun">dry-run（只看 diff）</button>
-            <button id="btnMerge">merge（写盘）</button>
-            <span class="hint">字段级锁：你在详情页改过的字段不会被覆盖，导入报告里的「锁定跳过」会列出来。</span>
+          <h2>聊天模型（对话 + 工具循环）</h2>
+          <div class="field">
+            <label for="chatProvider">provider</label>
+            <select id="chatProvider">
+              <option value="deepseek">DeepSeek（官方）</option>
+              <option value="qwen">通义千问（官方）</option>
+              <option value="openai">OpenAI（官方）</option>
+              <option value="tongji">同济大学（学校网关）</option>
+            </select>
           </div>
-          <pre class="mono" id="importReport" hidden></pre>
+          <div class="field">
+            <label for="chatModel">model</label>
+            <input id="chatModel" list="chatModelList" placeholder="deepseek-chat" />
+            <datalist id="chatModelList"></datalist>
+          </div>
+          <div class="row">
+            <button id="btnSaveChat" class="primary">保存聊天模型</button>
+            <span class="hint">只影响<strong>新建会话</strong>（会话创建时 provider/model 固定，旧会话不换模型）；密钥沿用上面的供应商配置。聊天 token 量大，建议留在官方便宜档，不要默认勾同济。</span>
+          </div>
         </div>
 
         <div class="panel" style="margin-top: 16px">

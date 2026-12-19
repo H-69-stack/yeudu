@@ -1,0 +1,895 @@
+/**
+ * 论文库页面样式（v12）：只做本页特有的排版，颜色/字体/按钮/徽章全部沿用 app.css 的变量与类。
+ * 破例改造仅三处：侧栏分组按钮、角色小节、条目的三行信息区（题录 / 承担作用 / 写作用字段）。
+ */
+
+/* ── 侧栏：论文分组 ─────────────────────────────────────────── */
+.paper-projects {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.paper-proj {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 10px;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  cursor: pointer;
+  font: inherit;
+}
+
+.paper-proj:hover {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--ink);
+}
+
+.paper-proj.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.paper-proj.active .paper-proj-name {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.paper-proj-name {
+  font-size: 13.5px;
+  line-height: 1.35;
+  color: var(--ink);
+}
+
+.paper-proj-sub {
+  font-size: 11.5px;
+  color: var(--ink3);
+  font-variant-numeric: tabular-nums;
+}
+
+.paper-new-proj {
+  width: 100%;
+  margin-top: 8px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  border-style: dashed;
+  color: var(--ink2);
+}
+
+.paper-legend ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.paper-legend li {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 12px;
+  color: var(--ink3);
+}
+
+.paper-legend b {
+  font-weight: 600;
+  color: var(--ink2);
+}
+
+/* ── 工具条里的检索下拉 ─────────────────────────────────────── */
+/* 两段式：左「检索 + 角色」（可伸缩），右「过滤 + 编辑」（靠右），
+   避免单行 6 个控件互相挤压、按钮被挤到第二行。 */
+.paper-toolbar {
+  flex-wrap: wrap;
+}
+
+.paper-add {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 420px;
+  min-width: 0;
+}
+
+.paper-add #addQ {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.paper-filters {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+}
+
+.paper-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--ink2);
+  white-space: nowrap;
+}
+
+.paper-check input {
+  margin: 0;
+}
+
+.paper-picker {
+  position: absolute;
+  top: calc(100% - 4px);
+  left: 8px;
+  right: 8px;
+  z-index: 40;
+  max-height: 320px;
+  overflow: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: 0 10px 26px rgba(28, 28, 26, 0.14);
+  padding: 4px;
+}
+
+.paper-picker[hidden] {
+  display: none;
+}
+
+.paper-pick {
+  display: grid;
+  grid-template-columns: 76px 1fr auto;
+  gap: 8px;
+  align-items: baseline;
+  width: 100%;
+  padding: 6px 8px;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  font: inherit;
+}
+
+.paper-pick:hover {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--ink);
+}
+
+.paper-pick-title {
+  font-size: 13px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.paper-pick-meta {
+  font-size: 11.5px;
+  color: var(--ink3);
+  white-space: nowrap;
+}
+
+.paper-pick-empty {
+  padding: 10px;
+  font-size: 12.5px;
+  color: var(--ink3);
+}
+
+/* ── 角色小节 ───────────────────────────────────────────────── */
+.paper-group {
+  border-top: 1px solid var(--line);
+  padding: 14px 16px 4px;
+}
+
+.paper-group:first-child {
+  border-top: none;
+  padding-top: 6px;
+}
+
+.paper-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.paper-group-head h2 {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+}
+
+.paper-role-icon {
+  color: var(--accent);
+  font-size: 12px;
+}
+
+.paper-count {
+  font-family: var(--sans);
+  font-size: 11.5px;
+  color: var(--ink3);
+  background: var(--accent-soft);
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-variant-numeric: tabular-nums;
+}
+
+.paper-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink3);
+}
+
+.paper-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.paper-empty {
+  padding: 14px 2px 18px;
+  font-size: 12.5px;
+  color: var(--ink3);
+}
+
+/* ── 条目行 ─────────────────────────────────────────────────── */
+.paper-row {
+  display: grid;
+  grid-template-columns: 1fr 244px;
+  gap: 14px;
+  padding: 10px 2px;
+  border-bottom: 1px dashed var(--line);
+}
+
+.paper-row:last-child {
+  border-bottom: none;
+}
+
+.paper-row:hover {
+  background: rgba(31, 95, 91, 0.03);
+}
+
+.paper-row.is-dropped {
+  opacity: 0.55;
+}
+
+.paper-row.is-dropped .paper-title {
+  text-decoration: line-through;
+}
+
+.paper-row-main {
+  min-width: 0;
+}
+
+.paper-row-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.paper-title {
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--ink);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.paper-title:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.paper-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--ink3);
+}
+
+.paper-no {
+  font-size: 11.5px;
+  color: var(--ink2);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 5px;
+}
+
+.paper-venue {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.paper-role-note {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink2);
+}
+
+.paper-write {
+  display: grid;
+  grid-template-columns: 66px 1fr;
+  gap: 3px 8px;
+  margin: 6px 0 0;
+  font-size: 12px;
+}
+
+.paper-write dt {
+  color: var(--ink3);
+  white-space: nowrap;
+}
+
+.paper-write dd {
+  margin: 0;
+  color: var(--ink2);
+  overflow-wrap: anywhere;
+}
+
+.paper-row-side {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-end;
+}
+
+.paper-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-content: flex-end;
+}
+
+.paper-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-content: flex-end;
+}
+
+.paper-act {
+  font-size: 12px;
+  color: var(--accent);
+  text-decoration: none;
+  padding: 3px 0;
+}
+
+.paper-act:hover {
+  text-decoration: underline;
+}
+
+.paper-act.muted {
+  color: var(--ink3);
+  cursor: default;
+}
+
+.paper-act.muted:hover {
+  text-decoration: none;
+}
+
+/* ── 弹窗表单 ───────────────────────────────────────────────── */
+.paper-form {
+  padding: 14px 16px 16px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.paper-form-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.paper-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.paper-field > label {
+  font-size: 12px;
+  color: var(--ink3);
+}
+
+.paper-field input,
+.paper-field select,
+.paper-field textarea {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  font: inherit;
+  font-size: 13px;
+  color: var(--ink);
+  box-sizing: border-box;
+}
+
+.paper-field textarea {
+  resize: vertical;
+  line-height: 1.55;
+}
+
+.paper-field input:focus,
+.paper-field select:focus,
+.paper-field textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.paper-form-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.paper-form-foot .hint {
+  font-size: 12px;
+  color: var(--ink3);
+}
+
+@media (max-width: 900px) {
+  .paper-row {
+    grid-template-columns: 1fr;
+  }
+  .paper-row-side {
+    align-items: flex-start;
+  }
+  .paper-badges,
+  .paper-acts {
+    justify-content: flex-start;
+  }
+  .paper-form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ── 研究中心：锚点 ─────────────────────────────────────────── */
+.center-box {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  background: var(--accent-soft);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+}
+
+.center-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.center-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.center-k {
+  flex: 0 0 60px;
+  color: var(--ink3);
+  font-size: 12px;
+}
+
+.center-v {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  text-decoration: none;
+  border-bottom: 1px dotted var(--ink3);
+}
+
+a.center-v:hover {
+  color: var(--accent);
+}
+
+.center-chip {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--ink2);
+  font-size: 11.5px;
+}
+
+.center-docs {
+  align-items: flex-start;
+}
+
+.center-doc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.center-doc {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12.5px;
+}
+
+.center-doc .mono {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink2);
+}
+
+/* ── 研究中心：主张 ─────────────────────────────────────────── */
+.claims {
+  position: relative;
+  z-index: 6;
+  margin: 16px 0 14px;
+}
+
+.claims-head {
+  padding: 10px 2px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.claims-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.claims-line h2 {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-size: 15px;
+  font-family: var(--serif);
+}
+
+.claims-line #newClaim {
+  flex: 0 0 auto;
+}
+
+.claims-head .hint {
+  display: block;
+  margin: 4px 0 0;
+}
+
+.claim-card {
+  padding: 10px 2px 12px;
+  border-bottom: 1px dashed var(--line);
+}
+
+.claim-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.claim-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+.claim-detail {
+  margin: 6px 0 4px;
+  font-size: 13px;
+  color: var(--ink2);
+}
+
+.claim-line {
+  margin: 3px 0;
+  font-size: 12.5px;
+  color: var(--ink2);
+}
+
+.claim-line b {
+  color: var(--ink3);
+  font-weight: 500;
+}
+
+.claim-links-view {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+}
+
+.claim-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  font-size: 12px;
+  color: var(--ink2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.claim-rel {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+}
+
+.claim-no {
+  color: var(--ink3);
+}
+
+/* 主张模态里的关联文献管理 */
+.claim-links {
+  margin: 10px 0 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.claim-links-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 13px;
+}
+
+.claim-link-add {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.claim-link-add select {
+  min-width: 0;
+}
+
+.claim-link-add select:first-child {
+  flex: 1 1 auto;
+}
+
+.claim-link-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.claim-link-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.claim-link-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink2);
+}
+
+/* 分组模态：锚点字段组 */
+.paper-fieldset {
+  margin: 10px 0 4px;
+  padding: 8px 10px 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.paper-fieldset legend {
+  padding: 0 4px;
+  color: var(--ink3);
+  font-size: 12px;
+}
+
+@media (max-width: 900px) {
+  .center-row {
+    flex-wrap: wrap;
+  }
+
+  .claim-link-add {
+    flex-wrap: wrap;
+  }
+}
+
+/* ── 研究步骤板（v14）──────────────────────────────────────────────── */
+
+.steps {
+  margin: 18px 0 6px;
+}
+
+.steps-head {
+  display: block;
+  padding-bottom: 6px;
+}
+
+.steps-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.steps-line h2 {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 17px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.steps-line button {
+  margin-left: auto;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.step-row {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.step-row.is-current {
+  border-color: var(--accent);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.step-row.is-done {
+  background: #f3f7f4;
+}
+
+.step-row.is-blocked {
+  background: #fbf3f3;
+}
+
+.step-row.is-dropped,
+.step-row.is-done .step-title {
+  color: var(--ink2);
+}
+
+.step-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.step-dot {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--panel);
+  color: var(--ink3);
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.step-dot-done {
+  border-color: var(--ok);
+  background: var(--ok);
+  color: #fff;
+}
+
+.step-dot-doing {
+  border-color: var(--run);
+  background: var(--run);
+  color: #fff;
+}
+
+.step-dot-blocked {
+  border-color: var(--err);
+  color: var(--err);
+  background: #fff;
+}
+
+.step-seq {
+  color: var(--ink3);
+  font-variant-numeric: tabular-nums;
+}
+
+.step-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.step-row.is-done .step-title {
+  text-decoration: line-through;
+  text-decoration-color: var(--ink3);
+}
+
+.step-tag {
+  padding: 0 5px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+}
+
+.step-detail {
+  margin: 5px 0 0 28px;
+  color: var(--ink2);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.step-line {
+  margin: 3px 0 0 28px;
+  color: var(--ink2);
+  font-size: 12.5px;
+}
+
+.step-line b {
+  color: var(--ink3);
+  font-weight: 500;
+}
+
+.step-note {
+  color: var(--err);
+}
+
+.step-when {
+  margin: 3px 0 0 28px;
+  font-size: 12px;
+}
+
+@media (max-width: 900px) {
+  .step-detail,
+  .step-line,
+  .step-when {
+    margin-left: 0;
+  }
+}

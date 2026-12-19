@@ -7,12 +7,32 @@
  */
 import { api, qs } from './api.js';
 import { toast, debounce } from './ui.js';
+import { loadLibraries, withLib, syncLibLinks } from './libraries.js';
 import { Viewer } from './viewer.js';
-import { TranslatePanel } from './translate.js';
-import { ChatPanel } from './chat.js';
+import { TranslatePanel } from './translate.js?v=20261107-chrome3';
+import { ChatPanel } from './chat.js?v=20261105-dshui7';
 
 const $ = (id) => document.getElementById(id);
 const no = new URL(location.href).searchParams.get('no') || '';
+
+/** 多库：后端没给 libraryKey 时，按 no 的前缀最长匹配兜底 */
+function matchLibKey(w, libs) {
+  if (w.libraryKey) return w.libraryKey;
+  const items = (libs.items || []).slice().sort((a, b) => (b.prefix || '').length - (a.prefix || '').length);
+  for (const lib of items) {
+    if (lib.prefix && String(w.no || '').startsWith(lib.prefix)) return lib.key;
+  }
+  return libs.default || 'agentwf';
+}
+
+/** 库内编号优先用后端 displayNo，其次剥掉库前缀 */
+function displayNoOf(w, libKey, libs) {
+  if (w.displayNo) return w.displayNo;
+  const lib = libs.byKey?.get?.(libKey);
+  const prefix = (lib && lib.prefix) || '';
+  const full = String(w.no || '');
+  return prefix && full.startsWith(prefix) ? full.slice(prefix.length) : full;
+}
 
 let detail = null;
 let viewer = null;
@@ -25,7 +45,6 @@ let refineEs = null;
 const state = {
   engine: '',
   tgtLang: 'zh-CN',
-  mode: 'dual',
   extractStatus: 'pending',
 };
 
@@ -35,10 +54,16 @@ async function boot() {
     return;
   }
   detail = await api.get(`/api/works/${no}`);
-  document.title = `${detail.work.no} ${detail.work.title.slice(0, 40)} · 阅读`;
-  $('docTitle').textContent = `${detail.work.no} · ${detail.work.title}`;
+  // 多库：算出该条目所属库，顶栏与面包屑都带上 lib，返回时不会掉回默认库
+  const libs = await loadLibraries();
+  const libKey = matchLibKey(detail.work, libs);
+  const dispNo = displayNoOf(detail.work, libKey, libs);
+  document.title = `${dispNo} ${detail.work.title.slice(0, 40)} · 阅读 · 文献工作台`;
+  $('docTitle').textContent = `${dispNo} · ${detail.work.title}`;
+  $('docTitle').title = `${detail.work.title}${libs.byKey?.get?.(libKey) ? `（${libs.byKey.get(libKey).label}）` : ''}`;
   $('docMeta').textContent = [detail.work.authors, detail.work.venue, detail.work.year].filter(Boolean).join(' · ');
-  $('crumbWork').href = `work.html?no=${encodeURIComponent(no)}`;
+  $('crumbWork').href = withLib(`work.html?no=${encodeURIComponent(no)}`, libKey, libs);
+  syncLibLinks(libKey, libs);
 
   if (!detail.asset || detail.asset.fileState !== 'present') {
     toast('该条目还没有本地 PDF，请先在详情页下载', 'warn', 5000);
@@ -55,14 +80,14 @@ async function boot() {
       viewer && typeof viewer.renderRegion === 'function'
         ? viewer.renderRegion(pageNo, box, canvas, opts)
         : Promise.resolve(false),
+    // 公式段：一页几十个，整页只渲染一次再裁切（见 Viewer.renderMathRegions）
+    renderMathRegions: (pageNo, items, opts) =>
+      viewer && typeof viewer.renderMathRegions === 'function'
+        ? viewer.renderMathRegions(pageNo, items, opts)
+        : Promise.resolve(false),
   });
-  // 版式页默认「仅译文」：中英文同格上下叠会显得挤，原文在左页 PDF 里已经能看到
-  if (panel.renderMode === 'layout') {
-    state.mode = 'dst';
-    panel.setMode('dst');
-    const radio = document.querySelector('input[name="mode"][value="dst"]');
-    if (radio) radio.checked = true;
-  }
+  // 阅读器恒为「仅译文」：对照模式已删除，原文只看左侧 PDF
+  panel.setMode('dst');
   viewer = new Viewer($('pages'), { scrollHost: $('pdfPane') });
   const savedScale = parseFloat(localStorage.getItem('agentlit.pdfScale'));
   if (savedScale && savedScale > 0) viewer.scale = savedScale;
@@ -107,7 +132,10 @@ async function loadEngines() {
     opt.disabled = !e.configured;
     sel.append(opt);
   }
-  const preferred = usable.find((e) => e.id === 'deepseek') || usable[0];
+  // 默认跟随设置页选中的翻译引擎（服务端 listEngines 带 current 标记）；
+  // 找不到才退回 deepseek / 第一个可用引擎。写死 deepseek 会让用户以为
+  // 「刚用同济翻好的页面没译文」——实际是前端在按 deepseek 查缓存。
+  const preferred = usable.find((e) => e.current) || usable.find((e) => e.id === 'deepseek') || usable[0];
   if (preferred) {
     sel.value = preferred.id;
     state.engine = preferred.id;
@@ -237,6 +265,65 @@ async function continueTranslate() {
   }
 }
 
+/** 只翻「正在读的这一页 + 下一页」：不用等全文，几秒就能看到中文 */
+async function translateCurrentPages() {
+  if (!state.engine) {
+    toast('没有可用引擎，请到设置页配置 apiKey', 'warn', 5000);
+    return;
+  }
+  const cur = Math.max(1, Number(viewer.currentPage) || 1);
+  const pages = [cur, cur + 1];
+  const btn = $('btnTranslatePage');
+  btn.disabled = true;
+  try {
+    const out = await api.post(`/api/works/${no}/translate`, {
+      engine: state.engine,
+      tgtLang: state.tgtLang,
+      scope: 'pages',
+      pages,
+      anchorPage: cur,
+    });
+    jobId = out.jobId;
+    setJobParam(jobId);
+    toast(`开始翻译第 ${pages.join('、')} 页（其余页保持原样）`, 'ok');
+    subscribe(jobId);
+  } catch (e) {
+    toast(`发起翻译失败：${e.message}（${e.code}）`, 'err', 6000);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/**
+ * 重试失败段：服务端把「质量闸判定不合格」的段记进 translate_skips 当作终态，
+ * 之后每轮翻译都会跳过它们（不再每轮重烧请求）。force=true 会先清空这些记录再重跑。
+ */
+async function retryFailed() {
+  if (!state.engine) {
+    toast('没有可用引擎，请到设置页配置 apiKey', 'warn', 5000);
+    return;
+  }
+  const btn = $('btnRetryFailed');
+  btn.disabled = true;
+  try {
+    const out = await api.post(`/api/works/${no}/translate`, {
+      engine: state.engine,
+      tgtLang: state.tgtLang,
+      scope: 'all',
+      anchorPage: viewer.currentPage,
+      force: true,
+    });
+    jobId = out.jobId;
+    setJobParam(jobId);
+    toast('已清空「永久不译」记录，重新尝试上次失败的段落', 'ok', 4600);
+    subscribe(jobId);
+  } catch (e) {
+    toast(`重试失败段失败：${e.message}`, 'err', 5000);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function cancelTranslate() {
   if (!jobId) return;
   try {
@@ -253,7 +340,10 @@ async function triggerRefine() {
   const btn = $('btnRefine');
   btn.disabled = true;
   try {
-    const out = await api.post(`/api/works/${no}/layout`, { engine: state.engine });
+    // 精排引擎/模型只在设置页里配置（translate.refineEngine / refineModel），
+    // 阅读器顶栏选的是「翻译引擎」；带上去会把 GLM 模型名发给 deepseek 之类，
+    // 触发 400 model 不匹配。
+    const out = await api.post(`/api/works/${no}/layout`, {});
     refineJobId = out.jobId;
     toast('已开始 AI 精排（逐页复核版面）', 'ok');
     subscribeRefine(refineJobId);
@@ -520,9 +610,8 @@ function setupChatResize() {
   const resizer = $('chatResizer');
   const root = document.documentElement;
   const saved = localStorage.getItem('agentlit.chatW');
-  if (saved) root.style.setProperty('--chat-w', saved);
-
-  const clamp = (w) => Math.max(300, Math.min(720, window.innerWidth * 0.72, w));
+  const clamp = (w) => Math.max(380, Math.min(760, window.innerWidth * 0.72, w));
+  if (saved) root.style.setProperty('--chat-w', `${clamp(parseFloat(saved) || 460)}px`);
   const apply = (w) => root.style.setProperty('--chat-w', `${clamp(w)}px`);
   const persist = () =>
     localStorage.setItem('agentlit.chatW', getComputedStyle(root).getPropertyValue('--chat-w').trim());
@@ -541,11 +630,271 @@ function setupChatResize() {
     window.addEventListener('mouseup', onUp);
   });
   resizer.addEventListener('keydown', (e) => {
-    const cur = parseFloat(getComputedStyle(root).getPropertyValue('--chat-w')) || 360;
+    const cur = parseFloat(getComputedStyle(root).getPropertyValue('--chat-w')) || 460;
     if (e.key === 'ArrowLeft') { apply(cur + 24); e.preventDefault(); }
     else if (e.key === 'ArrowRight') { apply(cur - 24); e.preventDefault(); }
     else return;
     persist();
+  });
+}
+
+function setupFullscreen() {
+  const btn = $('btnFullscreen');
+  if (!btn) return; // 工具栏按钮还没上线时静默跳过，避免 boot() 直接抛错
+  const root = document.documentElement;
+  const isFallback = () => document.body.classList.contains('fs-fallback');
+  const isFull = () => Boolean(document.fullscreenElement) || isFallback();
+
+  // 原生全屏由 <html>.reader-fullscreen 驱动，回退模式由 <body>.fs-fallback 驱动
+  const sync = () => {
+    const native = Boolean(document.fullscreenElement);
+    root.classList.toggle('reader-fullscreen', native);
+    const on = native || isFallback();
+    btn.setAttribute('aria-pressed', String(on));
+    btn.title = on ? '退出全屏（Esc）' : '全屏阅读（Esc 退出）';
+    // 顶栏隐藏/恢复后，工具条高度与对话抽屉起点都变了，通知布局相关逻辑重算
+    document.dispatchEvent(new CustomEvent('reader:layout-change'));
+  };
+
+  const enterFallback = () => {
+    document.body.classList.add('fs-fallback');
+    sync();
+  };
+
+  const exitFull = () => {
+    document.body.classList.remove('fs-fallback');
+    const p = document.fullscreenElement ? document.exitFullscreen?.() : null;
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+    sync();
+  };
+
+  const enterFull = () => {
+    if (!root.requestFullscreen) {
+      enterFallback();
+      return;
+    }
+    let p;
+    try {
+      // navigationUI 部分浏览器不认：抛错或被拒都退化成 CSS 全屏
+      p = root.requestFullscreen({ navigationUI: 'hide' });
+    } catch {
+      enterFallback();
+      return;
+    }
+    // 老实现返回 undefined（无 Promise），此时交给 fullscreenchange 回写状态
+    if (p && typeof p.catch === 'function') p.catch(enterFallback);
+  };
+
+  btn.addEventListener('click', () => {
+    if (isFull()) exitFull();
+    else enterFull();
+  });
+
+  // 原生全屏状态变化（含浏览器 Esc 退出）时回写类名与按钮状态
+  document.addEventListener('fullscreenchange', sync);
+  document.addEventListener('fullscreenerror', enterFallback);
+
+  // Esc 退出：原生全屏浏览器自己会退，这里主要兜 CSS 回退模式
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !isFull()) return;
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    exitFull();
+  });
+
+  sync();
+}
+
+/* ── 阅读器外观：译文页面缩放 / 主题 / 工具条自动隐藏 / 快捷键 ─────────
+   工具条里的新控件由 reader.html 并行改造提供，可能还没上线：
+   本节一律「元素不存在就跳过」，HTML/CSS 到位后自动生效。 */
+function setupReaderChrome() {
+  const root = document.documentElement;
+  const ZOOM_KEY = 'agentlit.dstZoom';
+  const THEME_KEY = 'agentlit.theme';
+  const AUTO_KEY = 'agentlit.toolbarAuto';
+  const THEMES = ['paper', 'sepia', 'green', 'dim'];
+  const KEYS_HINT = 'F 全屏 · H 自动隐藏工具栏 · P 隐藏/显示原文 · U 原文跟随主题 · +/−/0 译文缩放 · T 切主题 · ←/→ 翻页 · Esc 退出全屏';
+
+  /* 译文页面缩放：比例由 panel.setDstZoom() 落到右侧版式页，这里只管状态、文案与存取 */
+  function clampZoom(v) {
+    if (!Number.isFinite(v)) return 1;
+    return Math.min(1.8, Math.max(0.7, Math.round(v * 10) / 10));
+  }
+  let dstZoom = clampZoom(parseFloat(localStorage.getItem(ZOOM_KEY)));
+  function applyZoom(v, persist = true) {
+    dstZoom = clampZoom(v);
+    // 不要自己改 DOM 字号：版式页缩放统一交给 TranslatePanel（方法可能还没上线）
+    if (panel && typeof panel.setDstZoom === 'function') panel.setDstZoom(dstZoom);
+    const label = $('dstZoomReset');
+    if (label) label.textContent = `${Math.round(dstZoom * 100)}%`;
+    if (persist) localStorage.setItem(ZOOM_KEY, String(dstZoom));
+  }
+
+  /* 主题：localStorage 优先；没存过就沿用 <html data-theme>（服务端写死的），再退 paper */
+  function applyTheme(v, persist = true) {
+    const theme = v || 'paper';
+    root.dataset.theme = theme;
+    const sel = $('themeSel');
+    if (sel) sel.value = theme;
+    if (persist) localStorage.setItem(THEME_KEY, theme);
+  }
+  function cycleTheme() {
+    const i = THEMES.indexOf(root.dataset.theme || 'paper');
+    applyTheme(THEMES[(i + 1) % THEMES.length]);
+  }
+  const savedTheme = localStorage.getItem(THEME_KEY);
+  const bootTheme = THEMES.includes(savedTheme) ? savedTheme : root.dataset.theme || 'paper';
+
+  /* 专注模式：隐藏左侧原文，译文铺满（pdf-hidden 只切类，布局交给 CSS） */
+  const PDF_KEY = 'agentlit.pdfHidden';
+  let pdfHidden = localStorage.getItem(PDF_KEY) === 'on'; // 默认显示原文
+
+  /* 原文是否跟随主题染色（关掉时 PDF 保持白纸、夜间只压亮度） */
+  const PDF_THEME_KEY = 'agentlit.pdfTheme';
+  let pdfTheme = localStorage.getItem(PDF_THEME_KEY) !== 'off';
+  function setPdfTheme(on, persist = true) {
+    pdfTheme = Boolean(on);
+    root.classList.toggle('pdf-plain', !pdfTheme);
+    const btn = $('btnPdfTheme');
+    if (btn) {
+      btn.setAttribute('aria-pressed', String(pdfTheme));
+      btn.title = pdfTheme ? '原文跟随主题：开（U 切换）' : '原文跟随主题：关（U 切换）';
+    }
+    if (persist) localStorage.setItem(PDF_THEME_KEY, pdfTheme ? 'on' : 'off');
+  }
+  function setPdfHidden(on, persist = true) {
+    pdfHidden = Boolean(on);
+    // 切模式会让译文纸重新排版（宽度变了），先记住阅读进度再按比例还原，避免跳回顶部
+    const pane = $('dstPane');
+    const maxScroll = pane ? Math.max(0, pane.scrollHeight - pane.clientHeight) : 0;
+    const ratio = pane && maxScroll > 0 ? pane.scrollTop / maxScroll : 0;
+    root.classList.toggle('pdf-hidden', pdfHidden);
+    const btn = $('btnPdfToggle');
+    if (btn) {
+      btn.setAttribute('aria-pressed', String(pdfHidden));
+      btn.title = pdfHidden ? '显示左侧原文（P）' : '隐藏左侧原文，译文铺满（P）';
+    }
+    if (persist) localStorage.setItem(PDF_KEY, pdfHidden ? 'on' : 'off');
+    if (panel && typeof panel.relayoutAll === 'function') panel.relayoutAll();
+    if (pane) {
+      requestAnimationFrame(() => {
+        const max = Math.max(0, pane.scrollHeight - pane.clientHeight);
+        pane.scrollTop = Math.round(ratio * max);
+      });
+    }
+  }
+
+  /* 工具条自动隐藏（默认 on）：平时收起把高度让给正文，鼠标移到窗口最上方才滑出。
+     工具条在 autohide 模式是 fixed 悬浮层（见 reader.css），滑出/收起都不改正文高度，
+     所以鼠标「蹭」到顶部不会让正在读的段落跳一下。
+     toolbar-autohide = 模式开启，toolbar-hidden = 此刻收起。 */
+  const TOP_EDGE = 12;    // 鼠标进入窗口顶端这 12px 就唤出
+  const HIDE_DELAY = 220; // 离开后稍等一下再收，避免贴着边缘来回抖
+  let autoOn = localStorage.getItem(AUTO_KEY) !== 'off'; // 默认 on
+  const toolbarEl = document.querySelector('.reader-toolbar');
+  const topbarEl = document.querySelector('header.topbar');
+  let hideTimer = 0;
+
+  function revealToolbar() {
+    if (hideTimer) { clearTimeout(hideTimer); hideTimer = 0; }
+    root.classList.remove('toolbar-hidden');
+  }
+  function concealToolbar() {
+    if (!autoOn) return;
+    root.classList.add('toolbar-hidden');
+  }
+  /* 焦点还在输入框 / 下拉里（原生弹层可能盖住鼠标）时先别收 */
+  function toolbarHasFormFocus() {
+    const a = document.activeElement;
+    return Boolean(a && toolbarEl && toolbarEl.contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName));
+  }
+  function scheduleConceal() {
+    if (!autoOn || hideTimer) return;
+    hideTimer = setTimeout(() => {
+      hideTimer = 0;
+      if (!autoOn) return;
+      if (toolbarEl && toolbarEl.matches(':hover')) return; // 鼠标还停在工具条上
+      if (toolbarHasFormFocus()) return;
+      concealToolbar();
+    }, HIDE_DELAY);
+  }
+  function setAutoMode(on, persist = true) {
+    autoOn = Boolean(on);
+    root.classList.toggle('toolbar-autohide', autoOn);
+    if (autoOn) concealToolbar(); else revealToolbar();
+    const btn = $('btnAutoHide');
+    if (btn) {
+      btn.setAttribute('aria-pressed', String(autoOn));
+      btn.title = autoOn
+        ? '自动隐藏：已开（鼠标移到窗口顶部才出现，点这里或按 H 关闭）'
+        : '自动隐藏：已关（工具条常显，点这里或按 H 开启）';
+    }
+    if (persist) localStorage.setItem(AUTO_KEY, autoOn ? 'on' : 'off');
+    // 工具条从「占一行」变成「悬浮」会改变右侧抽屉的起始位置，通知 bind() 重算
+    document.dispatchEvent(new CustomEvent('reader:layout-change'));
+  }
+
+  // 先恢复上次的状态（此时 panel 已建好，缩放能直接生效）
+  applyZoom(dstZoom, false);
+  applyTheme(bootTheme, false);
+  setAutoMode(autoOn, false);
+  setPdfHidden(pdfHidden, false);
+  setPdfTheme(pdfTheme, false);
+
+  // 工具条按钮（HTML 同事没上线前全部安全跳过）
+  const autoBtn = $('btnAutoHide');
+  if (autoBtn) autoBtn.addEventListener('click', () => setAutoMode(!autoOn));
+  const zoomOutBtn = $('dstZoomOut');
+  if (zoomOutBtn) zoomOutBtn.addEventListener('click', () => applyZoom(dstZoom - 0.1));
+  const zoomInBtn = $('dstZoomIn');
+  if (zoomInBtn) zoomInBtn.addEventListener('click', () => applyZoom(dstZoom + 0.1));
+  const zoomResetBtn = $('dstZoomReset');
+  if (zoomResetBtn) zoomResetBtn.addEventListener('click', () => applyZoom(1));
+  const themeSel = $('themeSel');
+  if (themeSel) themeSel.addEventListener('change', () => applyTheme(themeSel.value));
+  const keysBtn = $('btnKeys');
+  if (keysBtn) keysBtn.addEventListener('click', () => toast(KEYS_HINT, 'info', 6000));
+  const pdfBtn = $('btnPdfToggle');
+  if (pdfBtn) pdfBtn.addEventListener('click', () => setPdfHidden(!pdfHidden));
+  const pdfThemeBtn = $('btnPdfTheme');
+  if (pdfThemeBtn) pdfThemeBtn.addEventListener('click', () => setPdfTheme(!pdfTheme));
+
+  // 鼠标位置驱动（不再跟滚动走）：到窗口最上方 → 滑出；离开工具条 → 稍等再收起。
+  // 非全屏时站点顶栏是吸顶的一条，鼠标停在它上面也算「到了最上面」；
+  // 全屏时 header.topbar 是 display:none，matches(':hover') 恒为 false，不用特判。
+  function pointerAtTop(e) {
+    if (e.clientY <= TOP_EDGE) return true;
+    if (toolbarEl && toolbarEl.matches(':hover')) return true;
+    if (topbarEl && topbarEl.matches(':hover')) return true;
+    return false;
+  }
+  window.addEventListener('mousemove', (e) => {
+    if (!autoOn) return;
+    if (pointerAtTop(e)) { revealToolbar(); return; }
+    if (toolbarHasFormFocus()) return;
+    scheduleConceal();
+  }, { passive: true });
+  // 鼠标移到别的窗口 / 别的屏时不跟着事件走，这里补一刀，免得工具条一直挂着
+  document.addEventListener('mouseleave', () => scheduleConceal());
+  // Tab 焦点进入工具条也唤出（纯键盘阅读时不然会摸不到它）
+  if (toolbarEl) toolbarEl.addEventListener('focusin', revealToolbar);
+
+  // 全局快捷键：输入控件内、Ctrl/Cmd/Alt 组合一律不接管（避开已有字号快捷键）
+  // Esc 由 setupFullscreen() 处理，这里不重复拦截。
+  document.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+    if (e.key === 'h' || e.key === 'H') { e.preventDefault(); setAutoMode(!autoOn); }
+    else if (e.key === 'f' || e.key === 'F') { e.preventDefault(); const btn = $('btnFullscreen'); if (btn) btn.click(); }
+    else if (e.key === '+' || e.key === '=') { e.preventDefault(); applyZoom(dstZoom + 0.1); }
+    else if (e.key === '-') { e.preventDefault(); applyZoom(dstZoom - 0.1); }
+    else if (e.key === '0') { e.preventDefault(); applyZoom(1); }
+    else if (e.key === 't' || e.key === 'T') { e.preventDefault(); cycleTheme(); }
+    else if (e.key === 'p' || e.key === 'P') { e.preventDefault(); setPdfHidden(!pdfHidden); }
+    else if (e.key === 'u' || e.key === 'U') { e.preventDefault(); setPdfTheme(!pdfTheme); }
+    else if (e.key === '?') { e.preventDefault(); toast(KEYS_HINT, 'info', 6000); }
   });
 }
 
@@ -557,18 +906,30 @@ function bind() {
     $('chatDrawer').setAttribute('aria-hidden', String(!open));
   });
   $('chatClose').addEventListener('click', () => {
-    document.body.classList.remove('chat-open');
+    document.body.classList.remove('chat-open', 'chat-full');
     $('chatToggle').setAttribute('aria-expanded', 'false');
     $('chatDrawer').setAttribute('aria-hidden', 'true');
   });
 
-  // 对话抽屉从工具条下方开始，避免打开对话时遮住翻译/导出等工具条入口
+  // 对话抽屉从工具条下方开始，避免打开对话时遮住翻译/导出等工具条入口。
+  // 全屏时站点顶栏（header.topbar）被隐藏，这里按「顶栏实际可见高度」算，别写死 50px。
   const syncDrawerTop = () => {
     const tb = document.querySelector('.reader-toolbar');
-    if (tb) document.documentElement.style.setProperty('--drawer-top', `${tb.offsetHeight + 50}px`);
+    if (!tb) return;
+    const hdr = document.querySelector('header.topbar');
+    const full =
+      document.documentElement.classList.contains('reader-fullscreen') ||
+      document.body.classList.contains('fs-fallback');
+    const hdrH = !full && hdr ? hdr.getBoundingClientRect().height : 0;
+    // 自动隐藏模式（默认）下工具条是悬浮层，不占正文高度：抽屉直接从顶栏下面开始
+    const overlay = document.documentElement.classList.contains('toolbar-autohide');
+    const tbH = overlay ? 0 : tb.offsetHeight;
+    document.documentElement.style.setProperty('--drawer-top', `${Math.round(hdrH + tbH)}px`);
   };
   syncDrawerTop();
   window.addEventListener('resize', syncDrawerTop);
+  // 全屏切换会隐藏顶栏：让 setupFullscreen 的 sync() 顺带重算抽屉偏移
+  document.addEventListener('reader:layout-change', syncDrawerTop);
 
   // PDF 翻页 / 缩放
   $('pdfPrev').addEventListener('click', () => viewer.goToPage(viewer.currentPage - 1));
@@ -579,8 +940,12 @@ function bind() {
   setupFontScale();
   setupDstSearch();
   setupChatResize();
+  setupFullscreen();
+  setupReaderChrome();
 
   $('btnTranslate').addEventListener('click', triggerTranslate);
+  $('btnTranslatePage').addEventListener('click', translateCurrentPages);
+  $('btnRetryFailed').addEventListener('click', retryFailed);
   $('btnContinue').addEventListener('click', continueTranslate);
   $('btnCancel').addEventListener('click', cancelTranslate);
   $('btnRefine').addEventListener('click', triggerRefine);
@@ -604,11 +969,12 @@ function bind() {
     syncRenderBtn();
   }
 
-  for (const radio of document.querySelectorAll('input[name="mode"]')) {
-    radio.addEventListener('change', () => {
-      state.mode = radio.value;
-      panel.setMode(state.mode);
-    });
+
+  // 深链：?chat=1 直接展开右侧对话（用于分享/截图/快速提问）
+  if (new URL(location.href).searchParams.get('chat') === '1') {
+    document.body.classList.add('chat-open');
+    $('chatToggle').setAttribute('aria-expanded', 'true');
+    $('chatDrawer').setAttribute('aria-hidden', 'false');
   }
 }
 

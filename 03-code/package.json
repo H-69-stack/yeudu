@@ -9,9 +9,20 @@
   },
   "scripts": {
     "start": "node --no-warnings server/index.js",
-    "import": "node --no-warnings server/import-cli.js",
-    "import:dry": "node --no-warnings server/import-cli.js --dry-run",
-    "test": "node --no-warnings --test \"server/test/*.test.js\"",
+    "import": "node --no-warnings server/import-cli.js --mode=merge",
+    "import:dry": "node --no-warnings server/import-cli.js --mode=dry-run",
+    "import:merge": "node --no-warnings server/import-cli.js --mode=merge",
+    "enrich": "node --no-warnings server/enrich-cli.js --mode=merge",
+    "enrich:dry": "node --no-warnings server/enrich-cli.js --mode=dry-run",
+    "intro": "node --no-warnings server/intro-cli.js --mode=merge",
+    "intro:dry": "node --no-warnings server/intro-cli.js --mode=dry-run",
+    "metrics": "node --no-warnings server/metrics-cli.js",
+    "metrics:local": "node --no-warnings server/metrics-cli.js --skip-fetch",
+    "papers:seed": "node --no-warnings server/cli/seed-papers.js",
+    "papers:seed:apply": "node --no-warnings server/cli/seed-papers.js --mode=merge",
+    "test": "node --no-warnings --test \"server/test/*.test.js\" \"userscript/test/*.test.mjs\"",
+    "test:userscript": "node --no-warnings --test \"userscript/test/*.test.mjs\"",
+    "check:userscript": "node userscript/check-userscript.mjs",
     "fts:rebuild": "node --no-warnings server/cli/fts-rebuild.js"
   },
   "dependencies": {

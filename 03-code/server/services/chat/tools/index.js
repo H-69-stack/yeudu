@@ -8,7 +8,13 @@ import { tool as litRead } from './lit-read.js';
 import { tool as litSearch } from './lit-search.js';
 import { tool as litTranslation } from './lit-translation.js';
 import { tool as litUpdateNote } from './lit-update-note.js';
+import { tool as docSave } from './doc-save.js';
 import { tool as litPageImage } from './lit-page-image.js';
+import { tool as todoWrite } from './todo-write.js';
+import { tool as skill } from './skill.js';
+import { tool as subagent } from './subagent.js';
+import { tool as workflow } from './workflow.js';
+import { tool as sessionSearch } from './session-search.js';
 import { getSharedRenderer } from '../render/page-image-source.js';
 import { config } from '../../../config.js';
 
@@ -25,7 +31,34 @@ export const ALL_TOOLS = {
   lit_read: litRead,
   lit_translation: litTranslation,
   lit_update_note: litUpdateNote,
+  doc_save: docSave,
+  // —— 研究能力层（子代理 B，设计 §4）：core 依赖在 execute 时动态加载（tools/_core.js），
+  //    所以这里注册不依赖 A 的模块是否已落地；未就绪只表现为一次可读的工具错误。
+  todo_write: todoWrite,
+  skill,
+  subagent,
+  workflow,
+  session_search: sessionSearch,
 };
+
+/**
+ * 研究工具 → 配置开关（设计 §7）。lit_* 没有 enabled 语义（由 `chat.tools` 清单控制），
+ * 只有这五个工具支持 `chat.<section>.enabled === false` 时不注册。
+ * 注意用函数而不是布尔快照：`buildTools` 每轮都会调用，配置热改后下一轮即生效。
+ */
+const ENABLED_FLAGS = {
+  todo_write: () => config.chat?.todo?.enabled !== false,
+  skill: () => config.chat?.skill?.enabled !== false,
+  subagent: () => config.chat?.subagent?.enabled !== false,
+  workflow: () => config.chat?.workflow?.enabled !== false,
+  session_search: () => config.chat?.sessionSearch?.enabled !== false,
+};
+
+/** 该工具是否被配置显式关闭（未登记的 lit_* 永远视为启用） */
+function isEnabled(name) {
+  const flag = ENABLED_FLAGS[name];
+  return typeof flag === 'function' ? flag() : true;
+}
 
 /**
  * 条件注册视觉通道工具。
@@ -69,15 +102,19 @@ export const PAGE_IMAGE_STATUS = registerPageImage();
 /**
  * 按配置里的名字清单装配工具数组（顺序即 schema 顺序）。
  * @param {string[]} names
- * @returns {{tools:Array, unknown:string[]}}
+ * @returns {{tools:Array, unknown:string[], disabled:string[]}}
+ *   unknown  配置里写了但根本没实现的工具名（拼错/版本不匹配）
+ *   disabled 已实现但被 `chat.<section>.enabled === false` 显式关闭的研究工具
  */
 export function buildTools(names) {
   const tools = [];
   const unknown = [];
+  const disabled = [];
   for (const n of Array.isArray(names) ? names : []) {
     const t = ALL_TOOLS[n];
-    if (t) tools.push(t);
-    else unknown.push(n);
+    if (!t) unknown.push(n);
+    else if (!isEnabled(n)) disabled.push(n);
+    else tools.push(t);
   }
-  return { tools, unknown };
+  return { tools, unknown, disabled };
 }
