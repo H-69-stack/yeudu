@@ -429,12 +429,16 @@ function subscribe(id) {
   });
   es.addEventListener('done', async (ev) => {
     const p = JSON.parse(ev.data);
-    $('progressLine').textContent = `完成：${p.doneSegments}/${p.totalSegments} 段（失败 ${p.failedSegments}），请求 ${p.requests ?? 0}，缓存命中 ${p.cacheHits ?? 0}`;
+    const st = p.status || (p.failedSegments > 0 ? (p.doneSegments > 0 ? 'partial' : 'failed') : 'done');
+    const label = st === 'failed' ? '失败' : st === 'partial' ? '部分完成' : '完成';
+    $('progressLine').textContent = `${label}：${p.doneSegments}/${p.totalSegments} 段（失败 ${p.failedSegments}），请求 ${p.requests ?? 0}，缓存命中 ${p.cacheHits ?? 0}`;
     es.close();
     es = null;
     $('btnCancel').hidden = true;
     await loadSegments();
-    toast('翻译完成', 'ok');
+    if (st === 'failed') toast(`翻译失败：${p.errorMessage || '全部批次失败'}`, 'err', 6000);
+    else if (st === 'partial') toast(`翻译部分完成（失败 ${p.failedSegments} 段）`, 'warn', 5000);
+    else toast('翻译完成', 'ok');
   });
   es.addEventListener('paused', async () => {
     toast('已暂停（已译段落保留）', 'info');

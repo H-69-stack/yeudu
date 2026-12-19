@@ -16,6 +16,22 @@ import { config } from '../../config.js';
 import { AppError } from '../../errors.js';
 import { createLogger } from '../../logger.js';
 import { assembleCitations } from './citations.js';
+import { get as dbGet } from '../../db.js';
+
+function collectExtraAssetIds(toolLog) {
+  const ids = new Set();
+  for (const t of toolLog || []) {
+    if (!t || !t.ok) continue;
+    const aid = t.details && Number(t.details.assetId);
+    if (Number.isInteger(aid) && aid > 0) ids.add(aid);
+    const no = t.args && t.args.no;
+    if (no && (t.name === 'lit_read' || t.name === 'lit_translation' || t.name === 'lit_search')) {
+      const row = dbGet("SELECT a.id FROM assets a JOIN works w ON w.id = a.work_id WHERE w.no = ? AND a.kind = 'pdf'", [String(no)]);
+      if (row && row.id) ids.add(Number(row.id));
+    }
+  }
+  return [...ids];
+}
 import { maybeCompact } from './compaction.js';
 import { runToolLoop } from './loop.js';
 import { readAttachment, readAttachmentMeta } from './attachments.js';
@@ -459,7 +475,8 @@ export async function postMessageTools(chatId, body, res) {
         completionTokens: result.usage ? result.usage.completionTokens : null,
       });
     }
-    const citations = assembleCitations(asset ? asset.id : null, parseCitations(assistantText));
+    const extraAssetIds = collectExtraAssetIds(toolLog);
+    const citations = assembleCitations(asset ? asset.id : null, parseCitations(assistantText), { extraAssetIds });
     if (citations.length) send('citation', { citations });
 
     const assistantMsgId = insertAssistantMessage(chat, {
@@ -505,7 +522,8 @@ export async function postMessageTools(chatId, body, res) {
   } catch (e) {
     const code = e.code || (clientClosed ? 'E_CANCELED' : 'E_UPSTREAM');
     const truncated = clientClosed || code === 'E_CANCELED';
-    const citations = assembleCitations(asset ? asset.id : null, parseCitations(assistantText));
+    const extraAssetIds = collectExtraAssetIds(toolLog);
+    const citations = assembleCitations(asset ? asset.id : null, parseCitations(assistantText), { extraAssetIds });
     insertAssistantMessage(chat, {
       content: stripToolSyntax(assistantText),
       citations,

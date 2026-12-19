@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -144,8 +145,8 @@ const BUILTIN_DEFAULTS = {
     timeoutMs: 300000,
     historyTurns: 4,
     retrieveTopK: 24,
-    retrieveChars: 3600,
-    selectionChars: 1600,
+    retrieveChars: 8000,
+    selectionChars: 2400,
     minKeywordHitRatio: 0.3,
     rewriteFallback: true,   // 0 命中且含中文时，允许用廉价档改写成英文关键词再检索一次
     mockChunkDelayMs: 260,   // 仅 mock 引擎：每块之间的延迟，用于演示流式与取消
@@ -420,6 +421,16 @@ export function writeSecrets(patch) {
   const next = deepMerge(deepMerge({ providers: {}, engines: {}, download: {} }, readJsonIfExists(paths.secretPath) || {}), patch || {});
   fs.mkdirSync(paths.dataDir, { recursive: true });
   fs.writeFileSync(paths.secretPath, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
+  if (process.platform === 'win32' && process.env.USERNAME) {
+    try {
+      execFileSync('icacls', [paths.secretPath, '/inheritance:r', '/grant:r', `${process.env.USERNAME}:F`], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } catch {
+      /* ACL 收紧失败不阻断写入，可通过部署脚本手工执行 */
+    }
+  }
   Object.keys(secrets).forEach((k) => delete secrets[k]);
   Object.assign(secrets, next);
   return next;

@@ -39,6 +39,18 @@ export function createApp() {
   app.disable('x-powered-by');
   app.set('etag', false);
 
+  // 响应安全头：防止 MIME 嗅探、iframe 点击劫持与 Referer 泄露
+  app.use((_req, res, next) => {
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('X-Frame-Options', 'DENY');
+    res.set('Referrer-Policy', 'no-referrer');
+    res.set(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'",
+    );
+    next();
+  });
+
   app.use(traceMiddleware);
   app.use(
     securityMiddleware({

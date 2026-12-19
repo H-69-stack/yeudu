@@ -11,8 +11,27 @@
 import { AppError } from '../../errors.js';
 import { secrets } from '../../config.js';
 import { createLogger } from '../../logger.js';
+import { assertUrlSafe } from '../../middleware/security.js';
 
 const log = createLogger('llm');
+
+/** 校验 LLM 出站 URL：必须是 http/https；非 local provider 必须通过 SSRF 校验 */
+async function ensureLlmUrlSafe(url, providerId) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new AppError('E_BAD_REQUEST', 'LLM 服务地址不是合法 URL', { url: safeUrl(url) });
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new AppError('E_SSRF_BLOCKED', 'LLM 服务地址仅允许 http/https 协议', { url: safeUrl(url) });
+  }
+  const pid = String(providerId || '').trim();
+  if (pid === 'local' || process.env.AGENTLIT_ALLOW_LOOPBACK_LLM === '1') return;
+  // 内置高校网关（agi.tongji.edu.cn 解析到校园内网 10.x 地址），仅当 provider 与内置域名完全一致时放行
+  if (pid === 'tongji' && u.protocol === 'https:' && u.hostname === 'agi.tongji.edu.cn') return;
+  await assertUrlSafe(url);
+}
 
 const DEFAULTS = {
   deepseek: { baseUrl: 'https://api.deepseek.com/v1', protocol: 'openai-chat' },
@@ -63,6 +82,7 @@ function combineSignal(timeoutMs, signal) {
  * @param {{method?:string, headers?:Object, body?:any, timeoutMs?:number, signal?:AbortSignal}} opts
  */
 async function httpJson(url, opts = {}) {
+  await ensureLlmUrlSafe(url, opts.providerId);
   const timeoutMs = opts.timeoutMs || 60000;
   const ctl = combineSignal(timeoutMs, opts.signal);
   let res;
@@ -172,6 +192,7 @@ export async function openaiChat(p) {
         body,
         timeoutMs: p.timeoutMs,
         signal: p.signal,
+        providerId: prov.id,
       }),
     { retries: p.retry === false ? 0 : 1, signal: p.signal },
   );
@@ -210,6 +231,7 @@ export async function geminiChat(p) {
         },
         timeoutMs: p.timeoutMs,
         signal: p.signal,
+        providerId: prov.id,
       }),
     { retries: p.retry === false ? 0 : 1, signal: p.signal },
   );
@@ -249,6 +271,7 @@ export async function anthropicChat(p) {
         },
         timeoutMs: p.timeoutMs,
         signal: p.signal,
+        providerId: prov.id,
       }),
     { retries: p.retry === false ? 0 : 1, signal: p.signal },
   );
@@ -270,37 +293,47 @@ export { httpJson as __httpJson };
 // 流式（对话用，§8.7 SSE）。非流式兜底：某些网关不返回 SSE，按整段文本推一个 delta。
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** 逐行解析 SSE（保留半截 JSON 的 buffer 语义：只在遇到空行时交付一个完整事件） */
+/** 逐行解析 SSE（统一 CRLF、finally 关闭 reader 防止取消后上游继续生成计费） */
 async function* sseEvents(res) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = '';
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    let idx = buf.indexOf('\n\n');
-    while (idx >= 0) {
-      const raw = buf.slice(0, idx);
-      buf = buf.slice(idx + 2);
-      const dataLines = raw
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      let idx = buf.indexOf('\n\n');
+      while (idx >= 0) {
+        const raw = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        const dataLines = raw
+          .split('\n')
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5).trim());
+        if (dataLines.length) yield dataLines.join('\n');
+        idx = buf.indexOf('\n\n');
+      }
+    }
+    if (buf.trim()) {
+      const dataLines = buf
         .split('\n')
         .filter((l) => l.startsWith('data:'))
         .map((l) => l.slice(5).trim());
       if (dataLines.length) yield dataLines.join('\n');
-      idx = buf.indexOf('\n\n');
     }
-  }
-  if (buf.trim()) {
-    const dataLines = buf
-      .split('\n')
-      .filter((l) => l.startsWith('data:'))
-      .map((l) => l.slice(5).trim());
-    if (dataLines.length) yield dataLines.join('\n');
+  } finally {
+    await reader.cancel().catch(() => {});
+    try {
+      reader.releaseLock();
+    } catch {
+      /* ignore */
+    }
   }
 }
 
-async function postStream(url, { headers, body, timeoutMs, signal }) {
+async function postStream(url, { headers, body, timeoutMs, signal, providerId }) {
+  await ensureLlmUrlSafe(url, providerId);
   const ctl = combineSignal(timeoutMs, signal);
   let res;
   try {
@@ -353,6 +386,7 @@ export async function openaiChatStream(p) {
     body,
     timeoutMs: p.timeoutMs,
     signal: p.signal,
+    providerId: prov.id,
   });
   let text = '';
   let promptTokens = null;
@@ -360,36 +394,48 @@ export async function openaiChatStream(p) {
   let finishReason = null;
   /** index → {id, name, arguments}：流式 tool_calls 是**按 index 分片**下发的，必须自己拼 */
   const toolAcc = new Map();
-  for await (const data of sseEvents(res)) {
-    if (data === '[DONE]') break;
-    let json;
-    try {
-      json = JSON.parse(data);
-    } catch {
-      continue; // 半截/心跳：忽略这一条，不抛
-    }
-    const choice = json.choices && json.choices[0];
-    const delta = choice && choice.delta && choice.delta.content;
-    if (delta) {
-      text += delta;
-      if (p.onDelta) p.onDelta(delta);
-    }
-    const chunks = choice && choice.delta && choice.delta.tool_calls;
-    if (Array.isArray(chunks)) {
-      for (const tc of chunks) {
-        const idx = tc.index == null ? 0 : Number(tc.index);
-        const cur = toolAcc.get(idx) || { id: '', name: '', arguments: '' };
-        if (tc.id) cur.id = String(tc.id);
-        if (tc.function && tc.function.name) cur.name = String(tc.function.name);
-        if (tc.function && tc.function.arguments) cur.arguments += String(tc.function.arguments);
-        toolAcc.set(idx, cur);
+  try {
+    for await (const data of sseEvents(res)) {
+      if (data === '[DONE]') break;
+      let json;
+      try {
+        json = JSON.parse(data);
+      } catch {
+        continue; // 半截/心跳：忽略这一条，不抛
+      }
+      if (json && json.error) {
+        throw new AppError('E_UPSTREAM', `LLM 流内返回错误：${summarizeUpstream(json, data)}`, { provider: prov.id });
+      }
+      const choice = json.choices && json.choices[0];
+      const delta = choice && choice.delta && choice.delta.content;
+      if (delta) {
+        text += delta;
+        if (p.onDelta) p.onDelta(delta);
+      }
+      const chunks = choice && choice.delta && choice.delta.tool_calls;
+      if (Array.isArray(chunks)) {
+        for (const tc of chunks) {
+          const idx = tc.index == null ? 0 : Number(tc.index);
+          const cur = toolAcc.get(idx) || { id: '', name: '', arguments: '' };
+          if (tc.id) cur.id = String(tc.id);
+          if (tc.function && tc.function.name) cur.name = String(tc.function.name);
+          if (tc.function && tc.function.arguments) cur.arguments += String(tc.function.arguments);
+          toolAcc.set(idx, cur);
+        }
+      }
+      if (choice && choice.finish_reason) finishReason = choice.finish_reason;
+      if (json.usage) {
+        promptTokens = json.usage.prompt_tokens ?? promptTokens;
+        completionTokens = json.usage.completion_tokens ?? completionTokens;
       }
     }
-    if (choice && choice.finish_reason) finishReason = choice.finish_reason;
-    if (json.usage) {
-      promptTokens = json.usage.prompt_tokens ?? promptTokens;
-      completionTokens = json.usage.completion_tokens ?? completionTokens;
+  } catch (e) {
+    if (e instanceof AppError) throw e;
+    if (p.signal && p.signal.aborted) throw new AppError('E_CANCELED', '请求已取消');
+    if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
+      throw new AppError('E_TIMEOUT', `LLM 流式请求超时（${p.timeoutMs || 60000}ms）`, { provider: prov.id });
     }
+    throw new AppError('E_NETWORK', `LLM 流式读取失败：${e.message || e}`, { provider: prov.id });
   }
   const toolCalls = [...toolAcc.entries()]
     .sort((a, b) => a[0] - b[0])
@@ -399,9 +445,11 @@ export async function openaiChatStream(p) {
       arguments: c.arguments || '{}',
     }))
     .filter((c) => c.name);
+  const truncated = finishReason === 'length';
+  if (truncated) log.warn('llm.stream_truncated', { provider: prov.id, model: p.model, completionTokens });
   // 只调工具、还没产出正文的轮次是合法的：有 toolCalls 就不算空响应
   if (!text && !toolCalls.length) throw new AppError('E_UPSTREAM', 'LLM 流式返回空内容', { provider: prov.id });
-  return { text, promptTokens, completionTokens, finishReason, toolCalls, latencyMs: Date.now() - t0 };
+  return { text, promptTokens, completionTokens, finishReason, truncated, toolCalls, latencyMs: Date.now() - t0 };
 }
 
 /** Anthropic 流式（messages + SSE） */
@@ -421,10 +469,12 @@ export async function anthropicChatStream(p) {
     },
     timeoutMs: p.timeoutMs,
     signal: p.signal,
+    providerId: prov.id,
   });
   let text = '';
   let promptTokens = null;
   let completionTokens = null;
+  let finishReason = null;
   for await (const data of sseEvents(res)) {
     let json;
     try {
@@ -437,10 +487,13 @@ export async function anthropicChatStream(p) {
       if (p.onDelta) p.onDelta(json.delta.text);
     }
     if (json.type === 'message_start' && json.message && json.message.usage) promptTokens = json.message.usage.input_tokens ?? null;
-    if (json.type === 'message_delta' && json.usage) completionTokens = json.usage.output_tokens ?? null;
+    if (json.type === 'message_delta') {
+      if (json.usage) completionTokens = json.usage.output_tokens ?? null;
+      if (json.delta && json.delta.stop_reason) finishReason = json.delta.stop_reason;
+    }
   }
   if (!text) throw new AppError('E_UPSTREAM', 'Claude 流式返回空内容', { provider: prov.id });
-  return { text, promptTokens, completionTokens, finishReason: null, latencyMs: Date.now() - t0 };
+  return { text, promptTokens, completionTokens, finishReason, truncated: finishReason === 'max_tokens', latencyMs: Date.now() - t0 };
 }
 
 /**

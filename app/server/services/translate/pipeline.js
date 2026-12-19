@@ -55,10 +55,23 @@ const jobStats = new Map();
 function ensureRunner(jobId) {
   let r = runners.get(jobId);
   if (!r) {
-    r = { listeners: new Set(), ctl: new AbortController(), canceled: false };
+    r = { listeners: new Set(), ctl: new AbortController(), canceled: false, running: false };
     runners.set(jobId, r);
   }
   return r;
+}
+
+function closeRunnerListeners(jobId) {
+  const r = runners.get(jobId);
+  if (!r) return;
+  for (const fn of [...r.listeners]) {
+    try {
+      if (typeof fn.close === 'function') fn.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  r.listeners.clear();
 }
 
 function emit(jobId, event, payload) {
@@ -112,14 +125,19 @@ export function startTranslate(no, opts = {}) {
   if (active) {
     // paused 的任务：这是「继续翻译」——重开 runner 继续跑，已译段直接命中缓存（不重复计费）
     if (active.status === 'paused') {
-      run("UPDATE translate_jobs SET status='running', finished_at=NULL WHERE id = ?", [active.id]);
       const resumed = ensureRunner(active.id);
+      if (resumed.running) {
+        return { jobId: active.id, reused: true, status: 'running' };
+      }
+      run("UPDATE translate_jobs SET status='running', finished_at=NULL WHERE id = ?", [active.id]);
       resumed.canceled = false;
       resumed.ctl = new AbortController();
+      resumed.running = true;
       runJob(active.id, { engineIds: [engineId, ...(config.translate.fallbackEngines || [])], force: Boolean(opts.force) }).catch((e) => {
         log.error('translate.resume_crash', { jobId: active.id, message: e.message });
         finishJob(active.id, 'failed', e.code || 'E_INTERNAL', e.message);
         emit(active.id, 'error', { code: e.code || 'E_INTERNAL', message: e.message });
+        closeRunnerListeners(active.id);
       });
       log.info('translate.resume', { jobId: active.id, engine: engineId, tgtLang });
       return { jobId: active.id, reused: true, resumed: true, status: 'running' };
@@ -165,12 +183,14 @@ export function startTranslate(no, opts = {}) {
 
   const runner = ensureRunner(jobId);
   if (opts.force) runner.canceled = false;
+  runner.running = true;
   log.info('translate.start', { jobId, no, engine: engineId, model, total, scope, tgtLang });
   // 异步跑，不阻塞 HTTP 响应（202 立刻返回 jobId）
   runJob(jobId, { engineIds: [engineId, ...(config.translate.fallbackEngines || [])], force: Boolean(opts.force) }).catch((e) => {
     log.error('translate.crash', { jobId, message: e.message, stack: e.stack });
     finishJob(jobId, 'failed', e.code || 'E_INTERNAL', e.message);
     emit(jobId, 'error', { code: e.code || 'E_INTERNAL', message: e.message });
+    closeRunnerListeners(jobId);
   });
   return { jobId, reused: false, status: 'running' };
 }
@@ -296,10 +316,13 @@ async function runJob(jobId, { engineIds, force = false } = {}) {
   const asset = get('SELECT * FROM assets WHERE id = ?', [job.asset_id]);
   const work = get('SELECT * FROM works WHERE id = ?', [asset.work_id]);
   const runner = ensureRunner(jobId);
+  runner.running = true;
+  try {
   const chain = engineChain(engineIds[0], engineIds.slice(1));
   if (!chain.length) {
     finishJob(jobId, 'failed', 'E_ENGINE_UNCONFIGURED', '没有可用的翻译引擎（缺少 apiKey/model）');
     emit(jobId, 'error', { code: 'E_ENGINE_UNCONFIGURED', message: '没有可用的翻译引擎' });
+    closeRunnerListeners(jobId);
     return;
   }
   const engine = chain[0];
@@ -359,10 +382,12 @@ async function runJob(jobId, { engineIds, force = false } = {}) {
   let hits = 0;
   for (const seg of segments) {
     const key = keyOf(seg);
-    const row = get('SELECT cache_key FROM translations WHERE cache_key = ?', [key]);
+    const row = get('SELECT cache_key, dst_text, engine, tgt_lang FROM translations WHERE cache_key = ?', [key]);
     if (row) {
       hits += 1;
       run('UPDATE translations SET hits = hits + 1, last_hit_at = ? WHERE cache_key = ?', [Date.now(), key]);
+      // 缓存命中也幂等确保译文索引在位，避免「译过却搜不到」
+      indexTranslation(seg.id, { engine: row.engine, tgtLang: row.tgt_lang, text: row.dst_text });
     } else {
       misses.push({ ...seg, cacheKey: key });
     }
@@ -619,20 +644,35 @@ async function runJob(jobId, { engineIds, force = false } = {}) {
 
   if (runner.canceled) {
     finishJob(jobId, 'paused', null, null, { doneSegments, failedSegments });
-    emit(jobId, 'paused', buildProgress(jobId, { total: segments.length, done: doneSegments, failed: failedSegments, pageTotals, pageDone, startedAt }));
+    emit(jobId, 'paused', {
+      ...buildProgress(jobId, { total: segments.length, done: doneSegments, failed: failedSegments, pageTotals, pageDone, startedAt }),
+      status: 'paused',
+    });
+    closeRunnerListeners(jobId);
     return;
   }
 
-  const status = failedSegments === 0 ? 'done' : doneSegments > 0 ? 'done' : 'failed';
-  finishJob(jobId, status, status === 'failed' ? 'E_UPSTREAM' : null, status === 'failed' ? '全部批次失败' : null, { doneSegments, failedSegments });
+  const status = resolveJobStatus(doneSegments, failedSegments);
+  const errCode = status === 'failed' ? 'E_UPSTREAM' : status === 'partial' ? 'E_PARTIAL' : null;
+  const errMsg =
+    status === 'failed'
+      ? '全部批次失败'
+      : status === 'partial'
+        ? `部分段落失败（${failedSegments}/${segments.length}）`
+        : null;
+  finishJob(jobId, status, errCode, errMsg, { doneSegments, failedSegments });
   const finalPayload = buildProgress(jobId, { total: segments.length, done: doneSegments, failed: failedSegments, pageTotals, pageDone, startedAt });
   emit(jobId, 'done', {
     ...finalPayload,
+    status,
+    errorCode: errCode,
+    errorMessage: errMsg,
     usage,
     cacheHits: hits,
     requests,
     batches: plans.length,
   });
+  closeRunnerListeners(jobId);
   jobStats.set(jobId, { requests, batches: plans.length, cacheHits: hits, usage, finishedAt: Date.now() });
   log.info('translate.finished', {
     jobId,
@@ -645,6 +685,15 @@ async function runJob(jobId, { engineIds, force = false } = {}) {
     requests,
     durationMs: Date.now() - startedAt,
   });
+  } finally {
+    runner.running = false;
+  }
+}
+
+/** 终态判定（导出便于单测）：done / partial / failed */
+export function resolveJobStatus(doneSegments, failedSegments) {
+  if (!failedSegments || failedSegments <= 0) return 'done';
+  return doneSegments > 0 ? 'partial' : 'failed';
 }
 
 function buildProgress(jobId, p) {
@@ -842,23 +891,48 @@ export function streamTranslateEvents(id, res) {
   // 首帧：当前进度（重连的客户端立刻有底数）。
   // 早先这里手写字段，漏了 donePages/totalPages/requests，于是刚打开翻译面板时
   // 永远显示「页 0/— · 请求 0」；全命中缓存时更不会有后续帧来纠正它。
-  send('progress', progressFromDb(jobId) || { jobId, totalSegments: 0, doneSegments: 0, failedSegments: 0, status: job.status });
+  const initial = progressFromDb(jobId) || { jobId, totalSegments: 0, doneSegments: 0, failedSegments: 0, status: job.status };
+  send('progress', initial);
 
-  const listener = (event, payload) => send(event, payload);
-  runner.listeners.add(listener);
+  // 已处于终态且不在运行中的任务：推一次终态帧后立刻关闭连接，避免 SSE 永久挂起
+  if (['done', 'partial', 'failed', 'paused'].includes(job.status) && !runner.running) {
+    const evName = job.status === 'paused' ? 'paused' : 'done';
+    send(evName, { ...initial, status: job.status, errorCode: job.error_code, errorMessage: job.error_message });
+    res.end();
+    return;
+  }
 
-  const heartbeat = setInterval(() => res.write(': heartbeat\n\n'), 15000);
-  const cleanup = () => {
+  let closed = false;
+  const heartbeat = setInterval(() => {
+    if (!closed) res.write(': heartbeat\n\n');
+  }, 15000);
+  const cleanup = (fromTerminal = false) => {
+    if (closed) return;
+    closed = true;
     clearInterval(heartbeat);
     runner.listeners.delete(listener);
+    if (fromTerminal) {
+      try {
+        res.end();
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
     // 客户端断开 → 中止上游（已译段保留，job 转 paused，可续译）
     if (runner.listeners.size === 0 && ['running', 'queued'].includes(currentStatus(jobId))) {
       runner.canceled = true;
       runner.ctl.abort();
     }
   };
-  res.on('close', cleanup);
-  res.on('error', cleanup);
+  const listener = (event, payload) => {
+    if (!closed) send(event, payload);
+  };
+  listener.close = () => cleanup(true);
+  runner.listeners.add(listener);
+
+  res.on('close', () => cleanup(false));
+  res.on('error', () => cleanup(false));
 }
 
 function currentStatus(jobId) {

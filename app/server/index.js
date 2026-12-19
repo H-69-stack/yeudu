@@ -9,6 +9,7 @@ import { initLogger, createLogger, closeLogger } from './logger.js';
 import { createApp } from './app.js';
 import { bootDownloader, activeDownloadCount } from './services/downloader.js';
 import { bootTranslateJobs } from './services/translate/pipeline.js';
+import { bootResetExtracting } from './services/extractor.js';
 import { resyncStorage } from './services/storage.js';
 
 const log = createLogger('server');
@@ -19,14 +20,23 @@ async function main() {
   initLogger({ logDir: paths.logDir, logLevel: cfg.server.logLevel });
 
   openDb(cfg.server.dbPath);
+  // 必须先 applyDbSettings 再 migrate：确保迁移回填译文索引时读到的是 DB 里的真实翻译引擎
+  try {
+    applyDbSettings(all);
+  } catch (e) {
+    // 首次建空库时 settings 表尚未创建，迁移后再应用一次
+    log.warn('startup.apply_settings_deferred', { message: e.message });
+  }
   const mig = migrate();
   applyDbSettings(all);
   ensureDirs();
 
-  // 启动恢复：悬挂 job 重置为 queued（§9.4）；翻译任务置 paused（等用户点「继续翻译」）
+  // 启动恢复：悬挂 job 重置为 queued（§9.4）；翻译任务置 paused；残留 extracting 置 failed
   await bootDownloader();
   const pausedTranslateJobs = bootTranslateJobs();
   if (pausedTranslateJobs) log.warn('translate.reset_paused', { count: pausedTranslateJobs });
+  const resetExtracting = bootResetExtracting();
+  if (resetExtracting) log.warn('extract.reset_failed', { count: resetExtracting });
 
   // 启动自检：file_state='present' 的文件是否还在（§22 M1 自愈验收）
   let resync = null;
@@ -48,7 +58,7 @@ async function main() {
     });
     // 便于本地开发直接看到地址（结构化日志之外的一行提示）
     process.stdout.write(
-      `\n  Agent 工作流文献管理系统已启动：http://127.0.0.1:${cfg.server.port}/\n` +
+      `\n  文献阅读系统已启动：http://127.0.0.1:${cfg.server.port}/\n` +
         `  数据库：${cfg.server.dbPath}\n  下载目录：${cfg.download.downloadDir}\n\n`,
     );
   });
@@ -69,6 +79,27 @@ async function main() {
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+  const onFatal = (kind, err) => {
+    try {
+      log.error('process.fatal', {
+        kind,
+        message: (err && err.message) || String(err),
+        stack: err && err.stack,
+      });
+    } catch {
+      /* ignore logger failures during fatal shutdown */
+    }
+    try {
+      closeDb();
+      closeLogger();
+    } catch {
+      /* ignore */
+    }
+    process.stderr.write(`致命异常（${kind}）：${(err && (err.stack || err.message)) || String(err)}\n`);
+    process.exit(1);
+  };
+  process.on('unhandledRejection', (reason) => onFatal('unhandledRejection', reason));
+  process.on('uncaughtException', (err) => onFatal('uncaughtException', err));
 }
 
 main().catch((e) => {

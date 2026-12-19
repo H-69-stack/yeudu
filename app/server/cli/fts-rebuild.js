@@ -44,7 +44,7 @@ for (const a of assets) {
   total += segs.length;
   console.log(`asset ${a.id}: 原文索引 ${segs.length} 段`);
 }
-const bf = backfillTranslationIndex(assetId);
-console.log(`译文索引backfill：应索引 ${bf.expected}、写入 ${bf.indexed}、跳过 ${bf.skipped}`);
+const bf = backfillTranslationIndex(assetId ? { assetId } : null);
+console.log(`译文索引backfill：应索引 ${bf.expected}、写入 ${bf.indexed}、自愈 ${bf.healed}、跳过 ${bf.skipped}、历史悬空 ${bf.dangling}`);
 console.log(`原文索引合计 ${total} 段`);
 closeDb();

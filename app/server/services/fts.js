@@ -122,11 +122,19 @@ export function translationIndexCount() {
   return get('SELECT count(*) AS n FROM translations_fts').n;
 }
 
+/** 悬空译文行数（segment_id 在 segments 表中已不存在） */
+export function danglingTranslationCount() {
+  return get(
+    'SELECT count(*) AS n FROM translations t LEFT JOIN segments s ON s.id = t.segment_id WHERE t.segment_id IS NULL OR s.id IS NULL',
+  ).n;
+}
+
 /**
- * 从 `translations` 重建译文索引（运维/迁移用）。
- * 只取 segment_id 非空、且 engine/tgt_lang 属于当前生效目标的行 —— 一个段落一行。
- * @param {{assetId?:number|null, engine?:string, tgtLang?:string}} [opts]
- * @returns {{indexed:number, expected:number, skipped:number}}
+ * 从当前有效段落反向关联 `translations` 重建译文索引（运维/迁移/自愈用）。
+ * 与 `expectedTranslationIndexCount` 使用同一判据（asset_id + src_text + engine + tgt_lang），
+ * 同时自愈匹配行的 `translations.segment_id`；仍对不上当前有效段落的旧版本行计为 `dangling`。
+ * @param {{assetId?:number|null, engine?:string, tgtLang?:string}} [rawOpts]
+ * @returns {{indexed:number, expected:number, healed:number, skipped:number, dangling:number}}
  */
 export function backfillTranslationIndex(rawOpts) {
   const opts = rawOpts || {}; // 兼容 CLI 传 null（默认参数只吃 undefined，不吃 null）
@@ -134,43 +142,45 @@ export function backfillTranslationIndex(rawOpts) {
   const engine = opts.engine || active.engine;
   const tgtLang = opts.tgtLang || active.tgtLang;
   const params = [engine, tgtLang];
-  let where = 't.segment_id IS NOT NULL AND t.engine = ? AND t.tgt_lang = ?';
+  let extra = '';
   if (opts.assetId) {
-    where += ' AND t.asset_id = ?';
+    extra = ' AND s.asset_id = ?';
     params.push(Number(opts.assetId));
+    deleteTranslationIndexForAsset(opts.assetId);
+  } else {
+    run('DELETE FROM translations_fts');
   }
   const rows = all(
-    `SELECT t.segment_id, t.dst_text, t.engine, t.tgt_lang, t.asset_id, t.src_text, t.extract_version
-       FROM translations t
-      WHERE ${where}
-      ORDER BY t.segment_id`,
+    `SELECT s.id AS seg_id, t.cache_key, t.segment_id AS old_seg_id, t.dst_text, t.engine, t.tgt_lang
+       FROM segments s
+       JOIN assets a ON a.id = s.asset_id
+       JOIN translations t
+         ON t.asset_id = s.asset_id AND t.src_text = s.text AND t.engine = ? AND t.tgt_lang = ?
+      WHERE a.extract_version = s.extract_version AND s.is_math = 0 AND s.is_label = 0${extra}
+      ORDER BY s.id ASC, COALESCE(t.last_hit_at, 0) DESC, COALESCE(t.created_at, 0) DESC`,
     params,
   );
+  const seenSeg = new Set();
   let indexed = 0;
+  let healed = 0;
   let skipped = 0;
   for (const r of rows) {
-    const seg = get('SELECT id FROM segments WHERE id = ?', [r.segment_id]);
-    if (!seg) {
-      skipped += 1; // 段已被删除：不塞索引，避免指向不存在的段
+    if (seenSeg.has(r.seg_id)) {
+      skipped += 1;
       continue;
     }
-    indexTranslation(r.segment_id, { engine: r.engine, tgtLang: r.tgt_lang, text: r.dst_text });
-    indexed += 1;
-    // 内容寻址：同一段文本可能被多个段共用（translations 只有一行），
-    // 但索引是「按段」的 —— 必须把同资产内文本相同的其它段也补上，否则会出现「译了却搜不到」的段。
-    const twins = all(
-      `SELECT s.id FROM segments s JOIN assets a ON a.id = s.asset_id
-        WHERE s.asset_id = ? AND s.text = ? AND s.id <> ? AND a.extract_version = ?`,
-      [r.asset_id, r.src_text, r.segment_id, r.extract_version],
-    );
-    for (const t of twins) {
-      indexTranslation(t.id, { engine: r.engine, tgtLang: r.tgt_lang, text: r.dst_text });
-      indexed += 1;
+    seenSeg.add(r.seg_id);
+    if (Number(r.old_seg_id) !== Number(r.seg_id)) {
+      run('UPDATE translations SET segment_id = ? WHERE cache_key = ?', [r.seg_id, r.cache_key]);
+      healed += 1;
     }
+    indexTranslation(r.seg_id, { engine: r.engine, tgtLang: r.tgt_lang, text: r.dst_text });
+    indexed += 1;
   }
   const expected = expectedTranslationIndexCount(engine, tgtLang, opts.assetId || null);
-  log.info('fts.backfill_translations', { engine, tgtLang, scanned: rows.length, indexed, expected, skipped });
-  return { indexed, expected, skipped };
+  const dangling = danglingTranslationCount();
+  log.info('fts.backfill_translations', { engine, tgtLang, scanned: rows.length, indexed, healed, expected, skipped, dangling });
+  return { indexed, expected, healed, skipped, dangling };
 }
 
 /**

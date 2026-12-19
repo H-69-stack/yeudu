@@ -36,6 +36,27 @@ SELECT w.id, w.no, w.library_key, w.display_no, w.title_zh, w.verify_status, w.t
        dj.id AS job_id, dj.status AS job_status, dj.error_code AS job_error,
        dj.error_message AS job_error_message, dj.attempts AS job_attempts,
        dj.bytes_done AS job_bytes_done, dj.bytes_total AS job_bytes_total,
+       dj.next_retry_at AS job_next_retry_at, dj.source AS job_source, dj.url AS job_url
+  FROM works w
+  LEFT JOIN assets a ON a.work_id = w.id AND a.kind = 'pdf'
+  LEFT JOIN download_jobs dj ON dj.id = (
+    SELECT j.id FROM download_jobs j WHERE j.work_id = w.id
+     ORDER BY (CASE WHEN j.status IN ('queued','resolving','downloading','verifying') THEN 0 ELSE 1 END), j.id DESC
+     LIMIT 1)
+`;
+
+const BASE_SELECT_WITH_TR = `
+SELECT w.id, w.no, w.library_key, w.display_no, w.title_zh, w.verify_status, w.terms, w.sort_no,
+       w.section_no, w.section, w.authors, w.title, w.year, w.venue, w.type, w.note,
+       w.arxiv_id, w.doi, w.isbn, w.link, w.source_note, w.origin, w.fields_locked, w.retired,
+       w.last_read_at, w.created_at, w.updated_at,
+       w.citations, w.citations_at, w.pick_score,
+       a.id AS asset_id, a.storage_rel_path, a.file_size, a.page_count, a.file_state,
+       a.extract_status, a.extract_version, a.extract_error, a.source AS asset_source,
+       a.source_url, a.downloaded_at, a.last_verified_at,
+       dj.id AS job_id, dj.status AS job_status, dj.error_code AS job_error,
+       dj.error_message AS job_error_message, dj.attempts AS job_attempts,
+       dj.bytes_done AS job_bytes_done, dj.bytes_total AS job_bytes_total,
        dj.next_retry_at AS job_next_retry_at, dj.source AS job_source, dj.url AS job_url,
        (SELECT count(*) FROM segments s WHERE s.asset_id = a.id AND s.is_math = 0 AND s.is_label = 0) AS seg_total,
        (SELECT count(*) FROM translations t WHERE t.asset_id = a.id AND t.extract_version = a.extract_version) AS tr_done
@@ -46,6 +67,41 @@ SELECT w.id, w.no, w.library_key, w.display_no, w.title_zh, w.verify_status, w.t
      ORDER BY (CASE WHEN j.status IN ('queued','resolving','downloading','verifying') THEN 0 ELSE 1 END), j.id DESC
      LIMIT 1)
 `;
+
+/** 批量回填当前页各 asset 的段落总数与已译数，消除每行两个相关子查询的 N+1 */
+function attachTranslateCounts(rows) {
+  const assetIds = [...new Set(rows.map((r) => r.asset_id).filter((id) => Number.isInteger(Number(id)) && Number(id) > 0).map(Number))];
+  if (!assetIds.length) {
+    for (const r of rows) {
+      r.seg_total = 0;
+      r.tr_done = 0;
+    }
+    return rows;
+  }
+  const ph = assetIds.map(() => '?').join(',');
+  const segMap = new Map(
+    all(
+      `SELECT asset_id, count(*) AS n FROM segments WHERE asset_id IN (${ph}) AND is_math = 0 AND is_label = 0 GROUP BY asset_id`,
+      assetIds,
+    ).map((x) => [Number(x.asset_id), Number(x.n)]),
+  );
+  const trMap = new Map(
+    all(
+      `SELECT t.asset_id, count(*) AS n
+         FROM translations t
+         JOIN assets a ON a.id = t.asset_id
+        WHERE t.asset_id IN (${ph}) AND t.extract_version = a.extract_version
+        GROUP BY t.asset_id`,
+      assetIds,
+    ).map((x) => [Number(x.asset_id), Number(x.n)]),
+  );
+  for (const r of rows) {
+    const aid = Number(r.asset_id);
+    r.seg_total = segMap.get(aid) || 0;
+    r.tr_done = trMap.get(aid) || 0;
+  }
+  return rows;
+}
 
 /**
  * 库元数据缓存（key → def）：标签/短标签是静态常量，不必每行去 statSync 一遍 CSV。
@@ -222,18 +278,22 @@ export function listWorks(p = {}) {
   // 「无开放源可自动下载」= 没有 arXiv 号 → 浏览器直传队列用它筛可人工采集的条目
   if (p.hasArxiv === true) where.push("IFNULL(w.arxiv_id,'') <> ''");
   if (p.hasArxiv === false) where.push("IFNULL(w.arxiv_id,'') = ''");
+  if (p.missingIntro === true) where.push("IFNULL(TRIM(w.intro_zh),'') = ''");
+  if (p.missingId === true) {
+    where.push("IFNULL(TRIM(w.doi),'') = '' AND IFNULL(TRIM(w.arxiv_id),'') = '' AND IFNULL(TRIM(w.link),'') = ''");
+  }
 
-  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const baseSql = `${BASE_SELECT} ${whereSql}`;
-
-  // 派生过滤（引用子查询列，必须包一层）
+  // 派生过滤（引用子查询列，仅在传 translateState 时使用带子查询版本）
   const derived = [];
   const derivedParams = [];
   if (p.translateState === 'none') derived.push('seg_total = 0');
   else if (p.translateState === 'partial') derived.push('tr_done > 0 AND tr_done < seg_total');
   else if (p.translateState === 'full') derived.push('seg_total > 0 AND tr_done >= seg_total');
 
-  const derivedWhere = derived.length ? ` WHERE ${derived.join(' AND ')}` : '';
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const needSub = derived.length > 0;
+  const baseSql = `${needSub ? BASE_SELECT_WITH_TR : BASE_SELECT} ${whereSql}`;
+  const derivedWhere = needSub ? ` WHERE ${derived.join(' AND ')}` : '';
   const wrapped = `SELECT * FROM (${baseSql})${derivedWhere}`;
 
   // 计数与列表共用同一组 WHERE（保证 total 与 items 永不失配）。
@@ -278,6 +338,7 @@ export function listWorks(p = {}) {
     pageSize,
     offset,
   ]);
+  if (!needSub) attachTranslateCounts(rows);
 
   return { total, page, pageSize, library: scope.key, pick: pick || null, items: rows.map(mapSummary) };
 }

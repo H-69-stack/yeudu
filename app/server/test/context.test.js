@@ -55,7 +55,7 @@ test('裁剪顺序：块超预算时先砍检索块，不砍 system 与问题', 
   assert.ok(messages[0].content.startsWith('你是一位严谨的学术文献助手'), 'system 不被裁');
   assert.ok(messages[1].content.includes('这是当前问题'), '当前问题不被裁');
   assert.ok(meta.truncated.some((t) => t.startsWith('retrieve')), '检索块被裁剪');
-  assert.ok(meta.chars.blocks <= 3600 + 50);
+  assert.ok(meta.chars.blocks <= 8000 + 50);
 });
 
 test('裁剪顺序：历史超预算时缩到最近 2 轮', () => {

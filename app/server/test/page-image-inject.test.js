@@ -173,6 +173,8 @@ async function startStub() {
 async function runLoopOnce({ port, attachmentId, injectImages }) {
   const prevInject = config.chat.pageImage.injectImages;
   const prevSecrets = secrets.providers[PROVIDER];
+  const prevAllow = process.env.AGENTLIT_ALLOW_LOOPBACK_LLM;
+  process.env.AGENTLIT_ALLOW_LOOPBACK_LLM = '1';
   config.chat.pageImage.injectImages = injectImages;
   // 把 provider 指向本地 stub：这样 client.js 真的发 HTTP，而不是被 mock 掉
   secrets.providers[PROVIDER] = { apiKey: 'stub-key', baseUrl: `http://127.0.0.1:${port}/v1` };
@@ -205,6 +207,8 @@ async function runLoopOnce({ port, attachmentId, injectImages }) {
     });
   } finally {
     config.chat.pageImage.injectImages = prevInject;
+    if (prevAllow === undefined) delete process.env.AGENTLIT_ALLOW_LOOPBACK_LLM;
+    else process.env.AGENTLIT_ALLOW_LOOPBACK_LLM = prevAllow;
     if (prevSecrets === undefined) delete secrets.providers[PROVIDER];
     else secrets.providers[PROVIDER] = prevSecrets;
   }

@@ -301,6 +301,8 @@ export async function extractAsset(assetId, opts = {}) {
     throw e instanceof AppError ? e : new AppError('E_EXTRACT_FAILED', e.message);
   }
 
+  try {
+
   // 词表修空格：必须在 buildPages 之前（本库 PDF 用负 Tw 压词距，pdf.js 会把空格吞掉）。
   const spaceSink = {};
   const spaceStats = restoreSpacesInPages(raw.pages, spaceSink);
@@ -495,6 +497,23 @@ export async function extractAsset(assetId, opts = {}) {
     durationMs: summary.durationMs,
   });
   return summary;
+  } catch (e) {
+    run("UPDATE assets SET extract_status='failed', extract_error=?, updated_at=? WHERE id=?", [
+      String((e && e.message) || e).slice(0, 500),
+      Date.now(),
+      asset.id,
+    ]);
+    throw e instanceof AppError ? e : new AppError('E_EXTRACT_FAILED', (e && e.message) || String(e));
+  }
+}
+
+/** 启动恢复：把上次异常退出遗留在 extracting 的资产重置为 failed，避免永久卡死 */
+export function bootResetExtracting() {
+  const r = run(
+    "UPDATE assets SET extract_status='failed', extract_error='上次抽取异常中断，请重试', updated_at=? WHERE extract_status='extracting'",
+    [Date.now()],
+  );
+  return r.changes;
 }
 
 function persistRuntimeInfo(pdfjsVersion, extractVersion, assetId) {

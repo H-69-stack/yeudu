@@ -150,9 +150,10 @@ async function postMessageLegacy(chatId, body, res) {
       // 检索决策（确定性）：无块 → 必须检索；否则看关键词命中率；同指纹跳过（打转检测）
       const lastMeta = lastContextMeta(chat.id);
       const fingerprint = retrievalFingerprint(content, selection ? selection.segmentIds : []);
+      const lastBlocks = Array.isArray(lastMeta.blocks) && lastMeta.blocks.length ? lastMeta.blocks : (lastMeta.hits || []);
       const decision = decideRetrieval({
         query: selection && selection.text ? `${content} ${selection.text}` : content,
-        blocks: lastMeta.blocks || [],
+        blocks: lastBlocks,
         fingerprint,
         lastFingerprint: lastMeta.fingerprint || null,
       });
@@ -180,6 +181,7 @@ async function postMessageLegacy(chatId, body, res) {
     meta.retrieval = { ...retrievalMeta, hits: hits.length, hitLangs: hits.slice(0, 8).map((h) => h.hitLang) };
     meta.fingerprint = retrievalMeta.fingerprint || null;
     meta.hits = hits.slice(0, 12).map((h) => ({ segmentId: h.segmentId, pageNo: h.pageNo, ord: h.ord, text: h.text, textDst: h.textDst || null, hitLang: h.hitLang }));
+    meta.blocks = meta.hits;
 
     // 两侧索引全空（含改写兜底重试后）→ 这是硬事实，落库 + 推给前端（不能只靠提示词让模型自觉）
     const retrievalMiss = assetId ? hits.length === 0 : false;

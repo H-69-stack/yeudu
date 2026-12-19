@@ -38,8 +38,8 @@
     "timeoutMs": 300000,
     "historyTurns": 4,
     "retrieveTopK": 24,
-    "retrieveChars": 3600,
-    "selectionChars": 1600,
+    "retrieveChars": 8000,
+    "selectionChars": 2400,
     "minKeywordHitRatio": 0.3,
     "engine": "tools",
     "tools": [

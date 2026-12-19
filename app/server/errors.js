@@ -27,6 +27,8 @@ export const ERROR_CODES = {
   E_EXTRACT_FAILED: { http: 500, message: '文本抽取失败' },
   E_NEEDS_OCR: { http: 422, message: '该 PDF 无文本层，需要 OCR（本期不做）' },
   E_CANCELED: { http: 409, message: '操作已被取消' },
+  E_FILE_MISSING: { http: 410, message: '本地 PDF 文件已丢失' },
+  E_PARTIAL: { http: 207, message: '部分完成（存在失败项）' },
   E_WORKFLOW_LIMIT: { http: 400, message: '工作流超出预算（脚本长度 / agent 数 / 运行时长）' },
   E_INTERNAL: { http: 500, message: '未分类的服务端异常' },
 };
@@ -56,14 +58,25 @@ export function fail(code, message, detail) {
   throw new AppError(code, message, detail);
 }
 
-/** 把任意异常归一化为 AppError（不改语义，只补 code） */
+/** 把任意异常归一化为 AppError（不改语义，补齐 HTTP/磁盘错误码映射且不泄露内部细节） */
 export function toAppError(e) {
   if (isAppError(e)) return e;
-  const err = new AppError(
-    e && e.code && ERROR_CODES[e.code] ? e.code : 'E_INTERNAL',
-    (e && e.message) || '未知异常',
-    null,
-  );
+  let code = 'E_INTERNAL';
+  let msg = '服务内部错误，请稍后重试';
+  if (e && (e.type === 'entity.too.large' || e.status === 413)) {
+    code = 'E_TOO_LARGE';
+    msg = ERROR_CODES.E_TOO_LARGE.message;
+  } else if (e && (e.type === 'entity.parse.failed' || e.status === 400)) {
+    code = 'E_BAD_REQUEST';
+    msg = '请求体格式不合法（需为合法 JSON）';
+  } else if (e && ['ENOSPC', 'EDQUOT', 'EPERM', 'EACCES', 'EROFS'].includes(e.code)) {
+    code = 'E_DISK';
+    msg = `本地写盘失败（${e.code}）`;
+  } else if (e && e.code && ERROR_CODES[e.code]) {
+    code = e.code;
+    msg = e.message || ERROR_CODES[e.code].message;
+  }
+  const err = new AppError(code, msg, null);
   err.stack = (e && e.stack) || err.stack;
   return err;
 }

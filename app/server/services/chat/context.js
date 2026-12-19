@@ -100,21 +100,35 @@ export function buildContext({ work, summary, blocks, history, question, selecti
     meta.truncated.push('history-clip');
   }
 
-  // 6) 选区（含前后各 1 段）——放尾部，绝不裁问题本身
+  // 6) 选区（优先保障用户选中原文，剩余预算再追加前后邻段）——放尾部，绝不裁问题本身
   let selectionText = '';
   if (selection && (selection.text || (selectionContext && selectionContext.length))) {
     const ctx = Array.isArray(selectionContext) ? selectionContext : [];
-    const body = [
-      ctx.length ? ctx.map((s) => wrapSegmentBlock({ pageNo: s.pageNo, ord: s.ord, text: s.text, dst: s.textDst || null })).join('\n\n') : '',
-      `【用户选中的原文】\n${clip(selection.text || '', b.selection).text}`,
-    ]
-      .filter(Boolean)
-      .join('\n\n');
-    selectionText = body;
-    if (len(selectionText) > b.selection) {
-      selectionText = clip(selectionText, Math.min(800, b.selection)).text;
-      meta.truncated.push('selection-to-800');
+    const selFloor = Math.min(b.selection, Math.max(800, Math.floor(b.selection * 0.7)));
+    const rawSel = String(selection.text || '').trim();
+    const selClipped = clip(rawSel, selFloor);
+    if (selClipped.clipped) meta.truncated.push('selection-clipped');
+    const selBlock = selClipped.text ? `【用户选中的原文】\n${selClipped.text}` : '';
+    const remainForCtx = Math.max(0, b.selection - len(selBlock) - (selBlock ? 2 : 0));
+    let ctxText = '';
+    if (ctx.length && remainForCtx > 60) {
+      const rendered = ctx.map((s) => wrapSegmentBlock({ pageNo: s.pageNo, ord: s.ord, text: s.text, dst: s.textDst || null }));
+      const kept = [];
+      let used = 0;
+      for (const blk of rendered) {
+        const cost = len(blk) + (kept.length ? 2 : 0);
+        if (used + cost > remainForCtx) {
+          meta.truncated.push('selection-context-trimmed');
+          break;
+        }
+        kept.push(blk);
+        used += cost;
+      }
+      ctxText = kept.join('\n\n');
+    } else if (ctx.length) {
+      meta.truncated.push('selection-context-trimmed');
     }
+    selectionText = [ctxText, selBlock].filter(Boolean).join('\n\n');
   }
 
   const questionText = `【用户问题】\n${String(question || '').trim()}`;

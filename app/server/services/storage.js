@@ -280,11 +280,15 @@ export function isPdfFilename(file) {
   return /\.pdf$/i.test(String(file));
 }
 
-/** downloadDir 内相对路径 → 绝对路径（经白名单校验） */
+/** downloadDir 内相对路径 → 绝对路径（拒绝绝对路径，并经 downloadDir 边界校验） */
 export function absFromRel(relPath) {
   if (!relPath) throw new AppError('E_NOT_FOUND', '该条目没有本地文件');
-  const abs = path.resolve(config.download.downloadDir, relPath);
-  return assertInScope(abs);
+  const raw = String(relPath);
+  if (path.isAbsolute(raw)) {
+    throw new AppError('E_PATH_OUT_OF_SCOPE', `拒绝绝对路径：${raw}`);
+  }
+  const abs = path.resolve(config.download.downloadDir, raw);
+  return assertInDownloadDir(abs);
 }
 
 /** 同盘临时目录（原子写：.part → rename） */
