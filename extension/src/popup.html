@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>文献 PDF 安全取回</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div id="loading" class="loading">正在读取页面…</div>
+
+  <main id="app" class="app" hidden>
+    <header class="head">
+      <div class="domain" id="domain">—</div>
+      <div class="page-title" id="pageTitle" title="">—</div>
+      <div class="doi" id="doi"></div>
+    </header>
+
+    <section class="lookup" id="lookupBox">
+      <span class="lookup-main" id="lookupMain">正在查询本机库…</span>
+      <span class="lookup-sub" id="lookupSub"></span>
+    </section>
+
+    <section class="quota" aria-label="额度">
+      <div class="quota-row">
+        <span class="q-label">今日</span>
+        <span class="bar"><i id="barDay"></i></span>
+        <span class="q-num" id="numDay">0/20</span>
+      </div>
+      <div class="quota-row">
+        <span class="q-label">本小时</span>
+        <span class="bar"><i id="barHour"></i></span>
+        <span class="q-num" id="numHour">0/6</span>
+      </div>
+      <div class="quota-row">
+        <span class="q-label">本域</span>
+        <span class="bar"><i id="barDomain"></i></span>
+        <span class="q-num" id="numDomain">0/8</span>
+      </div>
+    </section>
+
+    <div class="alert" id="alert" hidden></div>
+
+    <button id="btnRun" class="primary" type="button">下载并入库</button>
+    <div class="run-note" id="runNote" hidden></div>
+
+    <div class="actions">
+      <button id="btnWatch" class="secondary" type="button">仅监听手动下载 120s</button>
+      <button id="btnProbe" class="secondary" type="button">重新探测</button>
+      <button id="btnPause" class="secondary" type="button">暂停 24 小时</button>
+      <button id="btnOptions" class="secondary" type="button">设置</button>
+    </div>
+
+    <p class="safety">本扩展不会自行请求出版商，只会点击页面上的官方下载按钮</p>
+
+    <section class="audit">
+      <div class="audit-head">最近记录</div>
+      <ul id="auditList" class="audit-list">
+        <li class="audit-empty">暂无记录</li>
+      </ul>
+    </section>
+  </main>
+
+  <script src="lib/util.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,45 @@
+{
+  "manifest_version": 3,
+  "name": "文献 PDF 安全取回",
+  "version": "2.2.0",
+  "description": "只在你点击时动作：点击页面上真实存在的官方下载按钮，把 Chrome 已下好的 PDF 交给本地文献库（7317）。绝不自动触发、绝不直连出版商、绝不重试。",
+  "minimum_chrome_version": "114",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "downloads",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:7317/*",
+    "http://localhost:7317/*"
+  ],
+  "background": {
+    "service_worker": "src/background.js"
+  },
+  "action": {
+    "default_title": "文献 PDF 安全取回（点一下才动作）",
+    "default_popup": "src/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "options_page": "src/options.html",
+  "commands": {
+    "fetch-pdf": {
+      "suggested_key": {
+        "default": "Alt+Shift+D"
+      },
+      "description": "探测当前页并取回 PDF（与点图标等效的一次性动作）"
+    }
+  }
+}

@@ -1,27 +1,35 @@
-# 本仓库只纳入这四个目录（其余为工具链、依赖缓存、旧备份，不进版本库）
+# 仓库根目录忽略规则：只跟踪文献阅读系统核心源码、扩展、文档与测试
 /*
 !/.gitignore
-!/02-design/
-!/03-code/
-!/04-test/
-!/05-review/
+!/README.md
+!/启动.cmd
+!/停止.cmd
+!/app/
+!/extension/
+!/docs/
+!/tests/
 
 # ---- 运行时数据与密钥：永不入库 ----
-03-code/data/
-03-code/storage/
-03-code/.tmp/
-03-code/*.log
-03-code/**/*.db
-03-code/**/*.db-wal
-03-code/**/*.db-shm
-03-code/**/*.bak
-03-code/data/secret.json
-03-code/node_modules/
+app/data/
+app/storage/
+app/.tmp/
+app/*.log
+app/**/*.db
+app/**/*.db-wal
+app/**/*.db-shm
+app/**/*.bak
+app/data/secret.json
+app/node_modules/
+*.local.json
+!app/config.local.json
 
-# ---- 报告/临时产物 ----
-05-review/*.tmp
+# ---- 临时产物与缓存 ----
+docs/review/*.tmp
+docs/review/_tmp*/
+docs/design/.probe*/
+tests/.tmp/
+tests/tmp/
+tests/logs/
 *.zip
-
-# 测试探针留下的浏览器临时目录
-/04-test/.tmp/
-/04-test/logs/
+Thumbs.db
+.DS_Store

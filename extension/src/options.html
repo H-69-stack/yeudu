@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>文献 PDF 安全取回 · 设置</title>
+  <link rel="stylesheet" href="options.css" />
+</head>
+<body>
+  <main class="wrap">
+    <header class="top">
+      <div>
+        <h1>文献 PDF 安全取回</h1>
+        <p class="sub">只会点击页面上的官方下载按钮；不会自行请求出版商，也不会绕过任何验证。</p>
+      </div>
+      <div class="top-right">
+        <span class="badge" id="serviceBadge">服务状态未知</span>
+      </div>
+    </header>
+
+    <section class="card">
+      <h2>本机服务</h2>
+      <div class="row">
+        <label class="label" for="serviceBase">服务地址</label>
+        <div class="field">
+          <input id="serviceBase" type="text" spellcheck="false" placeholder="http://127.0.0.1:7317" />
+          <p class="hint">只接受 <code>http://127.0.0.1:7317</code> 或 <code>http://localhost:7317</code>；其它地址会被拒绝并回落到默认值。</p>
+        </div>
+      </div>
+      <div class="row">
+        <span class="label">待补录</span>
+        <div class="field inline">
+          <span id="pendingText">0 条</span>
+          <button id="btnDrain" class="btn small" type="button">立即补录</button>
+          <span class="hint">服务没开时下载的文件会留在这里，最多保留 7 天。</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>取回方式</h2>
+      <div class="row">
+        <label class="label" for="mode">模式</label>
+        <div class="field">
+          <select id="mode">
+            <option value="auto-click">auto-click：点击页面上的官方下载按钮（默认）</option>
+            <option value="watch-only">watch-only：只监听手动下载，不点任何按钮（更保守）</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <label class="label" for="watchSeconds">监听时长</label>
+        <div class="field inline">
+          <input id="watchSeconds" type="number" min="30" max="300" step="10" />
+          <span class="unit">秒</span>
+          <span class="hint">30–300 秒；仅监听时不会发出任何请求。</span>
+        </div>
+      </div>
+      <div class="row">
+        <span class="label">下载副本</span>
+        <div class="field">
+          <label class="check"><input id="keepCopy" type="checkbox" /> 入库后保留 Downloads 里的 PDF 副本</label>
+          <p class="hint">关闭后入库成功会调用浏览器删除该副本（文件已移动到库目录时删除会失败，属正常）。</p>
+        </div>
+      </div>
+      <div class="row">
+        <span class="label">高级</span>
+        <div class="field">
+          <label class="check"><input id="allowDirectHref" type="checkbox" /> 允许直接下载页面上的 href 链接</label>
+          <p class="hint risk">
+            默认关闭。开启后仍强制<b>同源</b>，并硬拒 <code>pdfft</code> / <code>stamp</code> / <code>getPDF</code> / <code>download?</code>
+            这类带签名 token 的直连端点；但“直接下载链接”本身离“绕过页面控件”只差一步，能不开就不开。
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>额度与间隔 <span class="title-note">（只能调低，不能调高）</span></h2>
+      <div class="grid3">
+        <div class="metric">
+          <label for="hourCap">每小时上限</label>
+          <input id="hourCap" type="number" min="1" max="6" step="1" />
+          <p class="hint">硬上限 6（协议绝对上限 12，设置页不可达）</p>
+        </div>
+        <div class="metric">
+          <label for="dayCap">每日上限</label>
+          <input id="dayCap" type="number" min="1" max="20" step="1" />
+          <p class="hint">硬上限 20（协议绝对上限 40）</p>
+        </div>
+        <div class="metric">
+          <label for="domainDayCap">单域每日上限</label>
+          <input id="domainDayCap" type="number" min="1" max="8" step="1" />
+          <p class="hint">硬上限 8（协议绝对上限 15）</p>
+        </div>
+        <div class="metric">
+          <label for="globalIntervalSec">全局最小间隔</label>
+          <input id="globalIntervalSec" type="number" min="20" max="900" step="5" />
+          <p class="hint">秒；默认 45，硬下限 20</p>
+        </div>
+        <div class="metric">
+          <label for="domainIntervalSec">同域最小间隔</label>
+          <input id="domainIntervalSec" type="number" min="45" max="1800" step="5" />
+          <p class="hint">秒；默认 120，硬下限 45</p>
+        </div>
+        <div class="metric">
+          <label for="paused">暂停全部下载</label>
+          <label class="check"><input id="paused" type="checkbox" /> 暂停 24 小时</label>
+          <p class="hint">等价于弹窗里的「暂停 24 小时」；被拦后的熔断不在此列。</p>
+        </div>
+      </div>
+    </section>
+
+    <div class="savebar">
+      <button id="btnSave" class="btn primary" type="button">保存设置</button>
+      <button id="btnReset" class="btn" type="button">恢复默认</button>
+      <span id="saveMsg" class="save-msg"></span>
+    </div>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>审计日志 <span class="title-note">（最近 500 条，本地保存）</span></h2>
+        <div class="card-actions">
+          <button id="btnExport" class="btn small" type="button">导出 JSON</button>
+          <button id="btnClear" class="btn small danger" type="button">清空</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="audit">
+          <thead>
+            <tr>
+              <th style="width:132px">时间</th>
+              <th style="width:150px">站点</th>
+              <th style="width:150px">DOI</th>
+              <th style="width:70px">动作</th>
+              <th style="width:64px">结果</th>
+              <th>详情</th>
+            </tr>
+          </thead>
+          <tbody id="auditBody">
+            <tr><td colspan="6" class="empty">暂无记录</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="hint footer-note">审计里不会写入 Cookie；URL 查询串中的 token / 签名参数会被剥离。</p>
+    </section>
+
+    <footer class="footer">
+      <p>本扩展不会自行请求出版商，只会点击页面上的官方下载按钮。所有对外网络请求只发往本机服务。</p>
+    </footer>
+  </main>
+
+  <script src="lib/util.js"></script>
+  <script src="lib/governor.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>
