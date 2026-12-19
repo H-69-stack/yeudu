@@ -1,8 +1,8 @@
 # 文献阅读系统
 
-本地多库文献管理与双语阅读工作台（监听 `http://127.0.0.1:7317/`），把 `D:\A-knowledge\` 下 9 份专题 CSV 文献清单汇入统一 Web 界面，支持检索、PDF 自动/安全取回、双语对照翻译、AI 精排、内容简介、精选/最新视图及研究编排。
+本地多库文献管理与双语阅读工作台（监听 `http://127.0.0.1:7317/`），把 `D:\A-knowledge\` 下 **12 个独立专题库**（按 4 大研究板块分组，当前已入库 4,001 条 + 3 个待扩充新库空槽）汇入统一 Web 界面，支持跨库检索、CSV 未同步提示、年份与完备度快捷筛选、PDF 自动/安全取回、双语对照翻译、AI 精排、内容简介、Crossref + OpenAlex 双源被引精选/最新视图及研究编排。
 
-> 详细功能与操作指南见 [`docs/使用说明.md`](docs/使用说明.md)；开发接口与数据库说明见 [`app/README.md`](app/README.md)。
+> 面向使用者：[`docs/使用说明.md`](docs/使用说明.md) ｜ 面向下游分类/扩充 Agent：[`docs/文献分类与扩充任务提示词.md`](docs/文献分类与扩充任务提示词.md) ｜ 开发接口与数据库：[`app/README.md`](app/README.md)
 
 ## 快速开始
 
@@ -20,7 +20,7 @@ npm run import:dry    # 预览 9 库 CSV 变更（不写库）
 npm run import        # 合并导入 9 库 CSV
 npm run enrich:dry    # 预览 DOI/arXiv 补全
 npm run intro:dry     # 预览中文内容简介生成
-npm run metrics       # 抓取 Crossref 被引并重算精选分
+npm run metrics       # Crossref + OpenAlex 双源抓取被引（含纯 arXiv 论文）并重算精选分
 ```
 
 ## 目录结构
@@ -46,6 +46,7 @@ npm run metrics       # 抓取 Crossref 被引并重算精选分
 ├── extension/               # Chrome/Edge MV3 扩展「文献 PDF 安全取回」（原 06-extension/）
 ├── docs/
 │   ├── 使用说明.md          # 面向使用者的完整手册
+│   ├── 文献分类与扩充任务提示词.md # 交给下游 Agent 做 12 库重分类与 3 新库扩充的完整提示词
 │   ├── design/              # 架构设计文档、多模态与视觉通道设计、说明配图（原 02-design/）
 │   └── review/              # 优化清单、评审记录与验收截图（原 05-review/）
 └── tests/                   # 独立测试与探针脚本（原 04-test/）
@@ -54,6 +55,13 @@ npm run metrics       # 抓取 Crossref 被引并重算精选分
     └── app-scripts/         # 从 app/ 归并的 E2E 与查库脚本
 ```
 
-## 多库数据源
+## 多库数据源（4 大研究板块 · 12 库）
 
-系统默认将 `app\` 的上两级目录（即 `D:\A-knowledge\`）作为多库清单根目录（可通过 `app/config.local.json` 的 `libraries.rootDir` 覆盖），9 份专题 CSV 仍保留在各自的专题目录中，详见 [`app/server/libraries.js`](app/server/libraries.js)。
+系统默认将 `app\` 的上两级目录（即 `D:\A-knowledge\`）作为多库清单根目录（可通过 `app/config.local.json` 的 `libraries.rootDir` 覆盖），各库 CSV 仍保留在各自的专题目录中，详见 [`app/server/libraries.js`](app/server/libraries.js)：
+
+- **核心方法与理论**：`sp`（信号处理）、`ml`（机器学习）、`dl`（深度学习与神经网络）、`algo`（人工智能算法 · 新建待扩充）
+- **压缩、量化与边缘**：`quant`（量化与量化推理 · 新建待扩充）、`light`（轻量化与边缘部署）
+- **大模型与智能体**：`llm`（大模型基础与推理 · 新建待扩充）、`aiagent`（AI Agent）、`agentwf`（Agent 工作流优化）
+- **应用领域 · PHM 与带电摩擦副**：`fd`（故障诊断）、`ring`（导电滚环故障诊断）、`roll`（滚环故障诊断）
+
+若任意库的 CSV 行数与数据库不一致，侧栏与总览页会自动显示同步徽标并引导前往设置页一键同步。
